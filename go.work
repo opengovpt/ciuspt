@@ -1,0 +1,7 @@
+// This file is for working in the repository. It is not used when another module requires github.com/opengovpt/ciuspt.
+go 1.26.0
+
+use (
+	.
+	./ciusptd
+)

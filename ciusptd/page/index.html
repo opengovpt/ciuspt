@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>ciusptd · CIUS-PT 2.1.1 e eSPap FE-AP</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>ciusptd</h1>
+    <p class="subtitle">Faturação Eletrónica B2G · CIUS-PT 2.1.1 (UBL 2.1) e plataforma eSPap FE-AP</p>
+  </div>
+  <span id="env-pill" class="badge"></span>
+</header>
+
+<main>
+  <p id="env-banner" class="notice" role="status"></p>
+  <p id="offline" class="notice bad" role="alert" hidden>O ciusptd não responde. Se o terminou, abra-o de novo.</p>
+
+  <section id="ended" hidden>
+    <h2>O ciusptd está a terminar</h2>
+    <p>As credenciais em memória foram apagadas. Pode fechar esta página.</p>
+  </section>
+
+  <section id="work">
+    <h2>1. Validar ficheiro XML CIUS-PT (offline)</h2>
+    <p class="small">Valide qualquer fatura, nota de débito ou nota de crédito UBL 2.1 localmente antes de enviar. Nenhum dado sai do computador.</p>
+    <div class="row">
+      <label class="check">
+        <input id="strict-feap" type="checkbox" checked>
+        <span>Aplicar controlo de qualidade FE-AP (IBAN mod-97, NIF PT mod-11, e-mail, assinatura PDF)</span>
+      </label>
+    </div>
+    <div id="dropzone" class="dropzone">
+      <p class="drop-title">Arraste um ficheiro XML CIUS-PT 2.1.1 para aqui</p>
+      <p class="small">ou escolha um ficheiro do seu computador (até 16 MiB).</p>
+      <input id="file" type="file" accept=".xml,text/xml,application/xml" hidden>
+      <button type="button" id="pick">Escolher XML CIUS-PT</button>
+    </div>
+    <p id="inspect-status" class="notice" role="status" aria-live="polite" hidden></p>
+
+    <div id="inspect-result" hidden>
+      <article class="card">
+        <div class="result-head">
+          <h3 id="inspect-filename"></h3>
+          <span id="inspect-badge" class="badge"></span>
+        </div>
+        <dl id="inspect-metrics" class="metrics"></dl>
+      </article>
+      <article id="tax-card" class="card" hidden>
+        <h3>Resumo de IVA por taxa</h3>
+        <div class="rows">
+          <table>
+            <thead><tr><th>Categoria</th><th>Regime</th><th>Taxa</th><th>Base</th><th>Imposto</th><th>Isenção</th></tr></thead>
+            <tbody id="tax-body"></tbody>
+          </table>
+        </div>
+      </article>
+      <article id="problems-card" class="card" hidden>
+        <h3 id="problems-title"></h3>
+        <div class="rows">
+          <table>
+            <thead><tr><th>Regra</th><th>Campo</th><th>Problema</th></tr></thead>
+            <tbody id="problems-body"></tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+
+    <h2>2. Ligação FE-AP e confirmação humana</h2>
+    <div id="connect-box" class="card">
+      <p id="connect-intro" class="small">As credenciais ficam apenas em memória enquanto o ciusptd estiver aberto. Nenhuma fatura é enviada para a eSPap sem a sua confirmação explícita nesta página.</p>
+      <form id="connect-form" class="form-grid" autocomplete="off">
+        <div>
+          <label for="feap-user">Utilizador FE-AP (JWT)</label>
+          <input id="feap-user" type="text" required autocomplete="username">
+        </div>
+        <div>
+          <label for="feap-pass">Palavra-passe FE-AP (JWT)</label>
+          <input id="feap-pass" type="password" required autocomplete="current-password">
+        </div>
+        <div>
+          <label for="basic-user">Utilizador Mensagens (Basic, opcional)</label>
+          <input id="basic-user" type="text" placeholder="Igual ao utilizador JWT se omitido">
+        </div>
+        <div>
+          <label for="basic-pass">Palavra-passe Mensagens (Basic, opcional)</label>
+          <input id="basic-pass" type="password" placeholder="Igual à palavra-passe JWT se omitida">
+        </div>
+        <div class="row">
+          <button type="submit" id="connect-btn">Ligar à FE-AP</button>
+        </div>
+      </form>
+      <p id="connect-err" class="notice bad" role="alert" hidden></p>
+    </div>
+
+    <div id="session-box" hidden>
+      <article class="card">
+        <div class="result-head">
+          <div>
+            <h3 id="session-user"></h3>
+            <p id="session-target" class="small"></p>
+          </div>
+          <div class="row">
+            <button type="button" id="clear-history" class="quiet">Limpar histórico</button>
+            <button type="button" id="disconnect" class="quiet">Desligar conta FE-AP</button>
+          </div>
+        </div>
+        <p id="subs-empty" class="small">Sem envios preparados. Quando uma IA preparar uma fatura ou confirmação de leitura via MCP, aparece aqui para revisão e aprovação.</p>
+        <div id="subs-list"></div>
+      </article>
+    </div>
+
+    <details id="ai">
+      <summary>Ligar uma IA neste computador (MCP)</summary>
+      <p>A IA pode validar e construir XML CIUS-PT, consultar estados na FE-AP e preparar envios. A IA <strong>nunca</strong> consegue confirmar nem enviar uma fatura sem a sua aprovação manual nesta página.</p>
+      <p>No <strong>Claude Desktop</strong>:</p>
+      <div class="code"><pre id="desktop"></pre><button type="button" class="quiet" data-copy="desktop">Copiar</button></div>
+      <p>No <strong>Claude Code</strong>:</p>
+      <div class="code"><pre id="code"></pre><button type="button" class="quiet" data-copy="code">Copiar</button></div>
+      <p>No <strong>Codex</strong>:</p>
+      <div class="code"><pre id="codex"></pre><button type="button" class="quiet" data-copy="codex">Copiar</button></div>
+    </details>
+  </section>
+</main>
+
+<footer>
+  <span id="version"></span>
+  <span>Projeto independente, sem ligação à eSPap, I.P.</span>
+  <button type="button" id="quit" class="quiet">Terminar o ciusptd</button>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
