@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -299,8 +302,11 @@ func TestFEAPClientJWTAndMessages(t *testing.T) {
 	c, err := ciuspt.NewClient(ciuspt.ClientConfig{
 		Environment: ciuspt.EnvPreProd,
 		BaseURL:     srv.URL,
+		MessagesURL: srv.URL,
 		Username:    "PT599999993",
 		Password:    "secret",
+		BasicUser:   "PT599999993",
+		BasicPass:   "secret",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -327,6 +333,278 @@ func TestFEAPClientJWTAndMessages(t *testing.T) {
 	}
 	if err := c.MarkMessageProcessed(ctx, "FEAP_PT", "PT599999993", "msg-1"); err != nil {
 		t.Fatalf("MarkMessageProcessed: %v", err)
+	}
+
+	// B3: Messages API must NOT silently fall back to Document API URL or JWT credentials.
+	docOnly, err := ciuspt.NewClient(ciuspt.ClientConfig{
+		Environment: ciuspt.EnvPreProd,
+		BaseURL:     srv.URL,
+		Username:    "PT599999993",
+		Password:    "secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := docOnly.ListQueuedMessages(ctx, "PT599999993", ""); !errors.Is(err, ciuspt.ErrNotConfigured) {
+		t.Fatalf("expected ErrNotConfigured when MessagesURL/BasicAuth omitted, got %v", err)
+	}
+}
+
+func fullOptionalInvoice() *ciuspt.Document {
+	doc := sampleInvoice()
+	doc.TaxPointDate = "2026-06-15"
+	doc.TaxCurrencyCode = "EUR"
+	doc.InvoicePeriod = &ciuspt.Period{StartDate: "2026-06-01", EndDate: "2026-06-30"}
+	doc.BillingReferences = []ciuspt.BillingReference{{ID: "FT 2026/000", IssueDate: "2026-05-15"}}
+	doc.DespatchDocumentReferenceID = "GR-2026-01"
+	doc.ReceiptDocumentReferenceID = "REC-2026-01"
+	doc.OriginatorDocumentRefID = "PROC-2026-09"
+	doc.ProjectReferenceID = "PROJ-2026-01"
+	doc.AdditionalDocumentReferences = []ciuspt.AdditionalReference{
+		{
+			ID:                  "DOC-1",
+			DocumentDescription: "Guia assinada",
+			Attachment: &ciuspt.Attachment{
+				EmbeddedBase64: base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\n%%EOF\n")),
+				MimeCode:       "application/pdf",
+				Filename:       "guia.pdf",
+			},
+		},
+	}
+	doc.Payee = &ciuspt.PayeeParty{Name: "Entidade Beneficiária, S.A.", IdentificationID: "PAYEE-1", CompanyID: "PT500000018"}
+	doc.TaxRepresentative = &ciuspt.TaxRepresentative{
+		Name:        "Representante Fiscal, Lda.",
+		VATID:       "PT599999993",
+		TaxSchemeID: "VAT",
+		PostalAddress: ciuspt.PostalAddress{
+			StreetName:  "Av. da Liberdade, 100",
+			CityName:    "Lisboa",
+			PostalZone:  "1250-145",
+			CountryCode: "PT",
+		},
+	}
+	doc.Delivery = &ciuspt.Delivery{
+		ActualDeliveryDate: "2026-06-14",
+		LocationID:         "LOC-01",
+		Address: &ciuspt.PostalAddress{
+			StreetName:  "Rua de Entrega, 5",
+			CityName:    "Porto",
+			PostalZone:  "4000-002",
+			CountryCode: "PT",
+		},
+		PartyName: "Armazém Municipal",
+	}
+	doc.PaymentTermsNote = "Pagamento a 30 dias"
+	return doc
+}
+
+func fullOptionalCreditNote() *ciuspt.Document {
+	cn := fullOptionalInvoice()
+	cn.Kind = ciuspt.KindCreditNote
+	cn.ID = "NC 2026/001"
+	cn.TypeCode = "381"
+	cn.DueDate = ""
+	cn.ProjectReferenceID = ""
+	cn.PaymentMeans[0].PaymentDueDate = "2026-07-15"
+	return cn
+}
+
+func TestCreditNoteAndAdversarialRegressions(t *testing.T) {
+	// B1: CreditNote with all optional fields round-trips cleanly and rejects DueDate/ProjectReference.
+	cn := fullOptionalCreditNote()
+	if probs := ciuspt.CheckWithOptions(cn, ciuspt.CheckOptions{StrictFEAP: true}); len(probs) > 0 {
+		t.Fatalf("fullOptionalCreditNote failed strict check: %v", probs)
+	}
+	var cnBuf bytes.Buffer
+	if err := ciuspt.Write(&cnBuf, cn); err != nil {
+		t.Fatalf("Write CreditNote failed: %v", err)
+	}
+	cnXML := cnBuf.String()
+	// TaxPointDate must appear before CreditNoteTypeCode; OriginatorDocumentReference after AdditionalDocumentReference.
+	if strings.Index(cnXML, "<cbc:TaxPointDate>") > strings.Index(cnXML, "<cbc:CreditNoteTypeCode>") {
+		t.Fatalf("CreditNote element order wrong: TaxPointDate after CreditNoteTypeCode")
+	}
+	if strings.Index(cnXML, "<cac:AdditionalDocumentReference>") > strings.Index(cnXML, "<cac:OriginatorDocumentReference>") {
+		t.Fatalf("CreditNote element order wrong: OriginatorDocumentReference before AdditionalDocumentReference")
+	}
+	cnGot, err := ciuspt.Read(strings.NewReader(cnXML))
+	if err != nil {
+		t.Fatalf("Read CreditNote failed: %v", err)
+	}
+	if probs := ciuspt.CheckWithOptions(cnGot, ciuspt.CheckOptions{StrictFEAP: true}); len(probs) > 0 {
+		t.Fatalf("round-tripped CreditNote failed check: %v", probs)
+	}
+
+	cnBad := fullOptionalCreditNote()
+	cnBad.DueDate = "2026-07-15"
+	cnBad.ProjectReferenceID = "P1"
+	cnBadProbs := ciuspt.Check(cnBad)
+	for _, want := range []string{"UBL-CR-01", "UBL-CR-02"} {
+		if !hasRule(cnBadProbs, want) {
+			t.Fatalf("expected %s on invalid CreditNote, got %v", want, cnBadProbs)
+		}
+	}
+
+	// SF1: XSD-invalid XML mutations must be rejected by Read().
+	var invBuf bytes.Buffer
+	if err := ciuspt.Write(&invBuf, sampleInvoice()); err != nil {
+		t.Fatal(err)
+	}
+	baseXML := invBuf.String()
+
+	if _, err := ciuspt.Read(strings.NewReader(strings.Replace(baseXML, "</Invoice>", "<cbc:UnknownJunk>x</cbc:UnknownJunk></Invoice>", 1))); err == nil {
+		t.Fatal("expected unknown child element to be rejected")
+	}
+	if _, err := ciuspt.Read(strings.NewReader(strings.Replace(baseXML, "<cbc:ID>FT 2026/001</cbc:ID>", "<cbc:ID>FT 2026/001</cbc:ID><cbc:ID>DUP</cbc:ID>", 1))); err == nil {
+		t.Fatal("expected duplicate cbc:ID to be rejected")
+	}
+	reordered := strings.Replace(baseXML, "<cbc:ID>FT 2026/001</cbc:ID><cbc:IssueDate>2026-06-15</cbc:IssueDate>", "<cbc:IssueDate>2026-06-15</cbc:IssueDate><cbc:ID>FT 2026/001</cbc:ID>", 1)
+	if reordered == baseXML {
+		// Pretty-printed with newline/indent
+		reordered = strings.Replace(baseXML, "<cbc:ID>FT 2026/001</cbc:ID>\n  <cbc:IssueDate>2026-06-15</cbc:IssueDate>", "<cbc:IssueDate>2026-06-15</cbc:IssueDate>\n  <cbc:ID>FT 2026/001</cbc:ID>", 1)
+	}
+	if reordered == baseXML {
+		t.Fatal("failed to construct reordered XML")
+	}
+	if _, err := ciuspt.Read(strings.NewReader(reordered)); err == nil {
+		t.Fatal("expected out-of-order cbc:IssueDate before cbc:ID to be rejected")
+	}
+
+	// SF2: Strict decimal/percent/quantity formats with no whitespace trimming.
+	badFmt := sampleInvoice()
+	badFmt.LegalMonetaryTotal.PayableAmount.Value = " 1430.00 "
+	badFmt.TaxTotals[0].Subtotals[0].TaxCategory.Percent = "23"
+	badFmt.Lines[0].Quantity = "10.12345"
+	badFmt.Lines[0].Price.PriceAmount.Value = "+100.00"
+	probs := ciuspt.Check(badFmt)
+	if len(probs) < 4 {
+		t.Fatalf("expected >=4 strict format problems, got %v", probs)
+	}
+
+	// Rule ID accuracy: BR-07, BR-CIUS-PT-21/22/23, BR-CIUS-PT-40, BR-62, BR-63.
+	badParty := sampleInvoice()
+	badParty.Supplier.EndpointSchemeID = ""
+	badParty.Customer.RegistrationName = ""
+	badParty.Customer.EndpointSchemeID = ""
+	badParty.Customer.PostalAddress.StreetName = ""
+	badParty.Customer.PostalAddress.CityName = ""
+	badParty.Customer.PostalAddress.PostalZone = ""
+	badParty.Customer.Contact = &ciuspt.Contact{}
+	partyProbs := ciuspt.Check(badParty)
+	for _, want := range []string{"BR-62", "BR-07", "BR-63", "BR-CIUS-PT-21", "BR-CIUS-PT-22", "BR-CIUS-PT-23", "BR-CIUS-PT-40"} {
+		if !hasRule(partyProbs, want) {
+			t.Fatalf("expected rule %s, got %v", want, partyProbs)
+		}
+	}
+
+	// SF5: HTTP 200 with IsValid:false must fail instead of returning empty/nil.
+	badFEAP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"IsValid":false,"ResultCode":500,"ResultMessage":"upstream failure"}`))
+	}))
+	defer badFEAP.Close()
+	c, err := ciuspt.NewClient(ciuspt.ClientConfig{
+		Environment: ciuspt.EnvPreProd,
+		BaseURL:     badFEAP.URL,
+		MessagesURL: badFEAP.URL,
+		Username:    "u",
+		Password:    "p",
+		BasicUser:   "bu",
+		BasicPass:   "bp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListQueuedMessages(context.Background(), "PT599999993", ""); err == nil {
+		t.Fatal("expected ListQueuedMessages to fail on HTTP 200 IsValid:false")
+	}
+	if _, err := c.GetMessageData(context.Background(), "PT599999993", "FEAP_PT", "m1"); err == nil {
+		t.Fatal("expected GetMessageData to fail on HTTP 200 IsValid:false")
+	}
+	if err := c.MarkMessageProcessed(context.Background(), "FEAP_PT", "PT599999993", "m1"); err == nil {
+		t.Fatal("expected MarkMessageProcessed to fail on HTTP 200 IsValid:false")
+	}
+
+	// SF6: LineResponse inside DocumentResponse must not overwrite document-level ResponseCode.
+	statusWithLine := []byte(`<?xml version="1.0" encoding="UTF-8"?><DocumentStatus xmlns="urn:oasis:names:specification:ubl:schema:xsd:DocumentStatus-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"><cac:DocumentResponse><cac:Response><cbc:ResponseCode>11</cbc:ResponseCode><cbc:Description>Aceite</cbc:Description></cac:Response><cac:DocumentReference><cbc:ID>FT 2026/001</cbc:ID></cac:DocumentReference><cac:LineResponse><cac:Response><cbc:ResponseCode>99</cbc:ResponseCode><cbc:Description>Line note</cbc:Description></cac:Response></cac:LineResponse></cac:DocumentResponse></DocumentStatus>`)
+	st, ok := ciuspt.ParseDocumentStatus(statusWithLine)
+	if !ok {
+		t.Fatal("ParseDocumentStatus returned false")
+	}
+	if st.ResponseCode != "11" || st.Description != "Aceite" || st.DocumentID != "FT 2026/001" {
+		t.Fatalf("LineResponse clobbered DocumentResponse: %+v", st)
+	}
+
+	// SF11: Huge flood of unknown elements rejected early without full tree allocation; encoding="utf8" & MaxInt64 safe.
+	flood := "<Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\">" + strings.Repeat("<a/>", 200000) + "</Invoice>"
+	if _, err := ciuspt.Read(strings.NewReader(flood)); err == nil {
+		t.Fatal("expected element flood to fail")
+	}
+	utf8XML := strings.Replace(baseXML, `encoding="UTF-8"`, `encoding="utf8"`, 1)
+	if _, err := ciuspt.ReadMax(strings.NewReader(utf8XML), math.MaxInt64); err != nil {
+		t.Fatalf("ReadMax with encoding=utf8 and MaxInt64 failed: %v", err)
+	}
+}
+
+func TestTheSchema(t *testing.T) {
+	xsdDir := os.Getenv("UBL_XSD_DIR")
+	if xsdDir == "" {
+		t.Skip("set UBL_XSD_DIR to the OASIS UBL 2.1 xsd/maindoc directory to run xmllint validation")
+	}
+	xmllint, err := exec.LookPath("xmllint")
+	if err != nil {
+		t.Skip("xmllint not installed")
+	}
+	invXSD := filepath.Join(xsdDir, "UBL-Invoice-2.1.xsd")
+	cnXSD := filepath.Join(xsdDir, "UBL-CreditNote-2.1.xsd")
+
+	validateXSD := func(name, xsd string, raw []byte) {
+		t.Helper()
+		tmp := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(xmllint, "--noout", "--nonet", "--schema", xsd, tmp).CombinedOutput()
+		if err != nil {
+			t.Fatalf("xmllint failed for %s: %v\n%s", name, err, out)
+		}
+	}
+
+	var invBuf bytes.Buffer
+	if err := ciuspt.Write(&invBuf, fullOptionalInvoice()); err != nil {
+		t.Fatal(err)
+	}
+	validateXSD("full-invoice.xml", invXSD, invBuf.Bytes())
+
+	var cnBuf bytes.Buffer
+	if err := ciuspt.Write(&cnBuf, fullOptionalCreditNote()); err != nil {
+		t.Fatal(err)
+	}
+	validateXSD("full-creditnote.xml", cnXSD, cnBuf.Bytes())
+
+	if exDir := os.Getenv("CIUSPT_EXAMPLES_DIR"); exDir != "" {
+		files, err := filepath.Glob(filepath.Join(exDir, "*.xml"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no XML files in %s", exDir)
+		}
+		for _, f := range files {
+			raw, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc, err := ciuspt.Read(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("%s: Read failed: %v", filepath.Base(f), err)
+			}
+			var out bytes.Buffer
+			if err := ciuspt.Write(&out, doc); err != nil {
+				t.Fatalf("%s: Write failed: %v", filepath.Base(f), err)
+			}
+			xsd := invXSD
+			if doc.Kind == ciuspt.KindCreditNote {
+				xsd = cnXSD
+			}
+			validateXSD("rt-"+filepath.Base(f), xsd, out.Bytes())
+		}
 	}
 }
 

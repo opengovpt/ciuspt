@@ -13,19 +13,33 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/opengovpt/ciuspt"
 )
 
+// Options configures the local FE-AP simulator.
+type Options struct {
+	Username  string
+	Password  string
+	BasicUser string // optional distinct Basic-Auth user (defaults to Username)
+	BasicPass string // optional distinct Basic-Auth password (defaults to Password)
+	TokenTTL  time.Duration
+}
+
 // Server simulates FE-AP JWT authentication, ProcessDocument, AsyncProcessesMonitor,
 // and Basic-Auth status messages (ListQueuedMessageIds, GetMessageData, ChangeQueuedToProcessed).
 type Server struct {
-	mu       sync.Mutex
-	username string
-	password string
-	token    string
-	results  map[string]string
-	messages map[string]*queuedMsg
+	mu          sync.Mutex
+	username    string
+	password    string
+	basicUser   string
+	basicPass   string
+	tokenTTL    time.Duration
+	token       string
+	tokenExpiry time.Time
+	results     map[string]string
+	messages    map[string]*queuedMsg
 }
 
 type queuedMsg struct {
@@ -38,11 +52,27 @@ type queuedMsg struct {
 
 // New returns an HTTP handler simulating FE-AP. If username/password are empty, any non-empty pair works.
 func New(username, password string) *Server {
+	return NewWithOptions(Options{Username: username, Password: password})
+}
+
+// NewWithOptions creates a simulator with separate Basic-Auth credentials and optional JWT TTL.
+func NewWithOptions(opts Options) *Server {
+	bUser := opts.BasicUser
+	if bUser == "" {
+		bUser = opts.Username
+	}
+	bPass := opts.BasicPass
+	if bPass == "" {
+		bPass = opts.Password
+	}
 	return &Server{
-		username: username,
-		password: password,
-		results:  map[string]string{},
-		messages: map[string]*queuedMsg{},
+		username:  opts.Username,
+		password:  opts.Password,
+		basicUser: bUser,
+		basicPass: bPass,
+		tokenTTL:  opts.TokenTTL,
+		results:   map[string]string{},
+		messages:  map[string]*queuedMsg{},
 	}
 }
 
@@ -54,6 +84,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /ListQueuedMessageIds", s.handleListMessages)
 	mux.HandleFunc("GET /GetMessageData", s.handleGetMessage)
 	mux.HandleFunc("POST /ChangeQueuedToProcessed", s.handleMarkProcessed)
+	mux.HandleFunc("GET /ChangeQueuedToProcessed", s.handleMarkProcessed)
+	// Also expose status messages under /messages/* to simulate a distinct svcadmin messages base URL.
+	mux.HandleFunc("GET /messages/ListQueuedMessageIds", s.handleListMessages)
+	mux.HandleFunc("GET /messages/GetMessageData", s.handleGetMessage)
+	mux.HandleFunc("POST /messages/ChangeQueuedToProcessed", s.handleMarkProcessed)
+	mux.HandleFunc("GET /messages/ChangeQueuedToProcessed", s.handleMarkProcessed)
 	return mux
 }
 
@@ -65,6 +101,19 @@ func (s *Server) checkUser(u, p string) bool {
 		return false
 	}
 	if s.password != "" && p != s.password {
+		return false
+	}
+	return true
+}
+
+func (s *Server) checkBasicUser(u, p string) bool {
+	if strings.TrimSpace(u) == "" || p == "" {
+		return false
+	}
+	if s.basicUser != "" && u != s.basicUser {
+		return false
+	}
+	if s.basicPass != "" && p != s.basicPass {
 		return false
 	}
 	return true
@@ -85,8 +134,11 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.token == "" {
-		s.token = "fake-feap-jwt-" + randomHex(12)
+	s.token = "fake-feap-jwt-" + randomHex(12)
+	if s.tokenTTL > 0 {
+		s.tokenExpiry = time.Now().Add(s.tokenTTL)
+	} else {
+		s.tokenExpiry = time.Time{}
 	}
 	tok := s.token
 	s.mu.Unlock()
@@ -107,7 +159,13 @@ func (s *Server) checkBearer(r *http.Request) bool {
 	got := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.token != "" && got == s.token
+	if s.token == "" || got != s.token {
+		return false
+	}
+	if !s.tokenExpiry.IsZero() && time.Now().After(s.tokenExpiry) {
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleProcess(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +259,7 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	u, p, ok := r.BasicAuth()
-	if !ok || !s.checkUser(u, p) {
+	if !ok || !s.checkBasicUser(u, p) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -235,7 +293,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 	u, p, ok := r.BasicAuth()
-	if !ok || !s.checkUser(u, p) {
+	if !ok || !s.checkBasicUser(u, p) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -267,7 +325,7 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMarkProcessed(w http.ResponseWriter, r *http.Request) {
 	u, p, ok := r.BasicAuth()
-	if !ok || !s.checkUser(u, p) {
+	if !ok || !s.checkBasicUser(u, p) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

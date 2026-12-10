@@ -23,11 +23,11 @@ const maxFEAPResponseBytes = 8 << 20
 type ClientConfig struct {
 	Environment Environment
 	BaseURL     string // optional override (e.g. local simulator); defaults to PreProdBaseURL or ProdBaseURL
-	MessagesURL string // optional override for Basic Auth status messages endpoints; defaults to BaseURL
+	MessagesURL string // base URL for Basic-Auth status message endpoints (FE-AP Guide §8.4-8.6, e.g. svcadmin.feap.gov.pt)
 	Username    string // JWT username for /api/Account/token
 	Password    string // JWT password for /api/Account/token
-	BasicUser   string // optional Basic Auth username for status message polling (defaults to Username)
-	BasicPass   string // optional Basic Auth password for status message polling (defaults to Password)
+	BasicUser   string // Basic Auth username for status message polling (FE-AP Guide §8.1, distinct from JWT)
+	BasicPass   string // Basic Auth password for status message polling (FE-AP Guide §8.1, distinct from JWT)
 	HTTPClient  *http.Client
 }
 
@@ -68,10 +68,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, fmt.Errorf("ciuspt: base URL: %w", err)
 	}
 	msgBase := strings.TrimRight(strings.TrimSpace(cfg.MessagesURL), "/")
-	if msgBase == "" {
-		msgBase = base
-	} else if err := checkEndpointURL(msgBase); err != nil {
-		return nil, fmt.Errorf("ciuspt: messages URL: %w", err)
+	if msgBase != "" {
+		if err := checkEndpointURL(msgBase); err != nil {
+			return nil, fmt.Errorf("ciuspt: messages URL: %w", err)
+		}
 	}
 	if strings.TrimSpace(cfg.Username) == "" || cfg.Password == "" {
 		return nil, errors.New("ciuspt: username and password are required")
@@ -85,22 +85,14 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			},
 		}
 	}
-	bUser := cfg.BasicUser
-	if bUser == "" {
-		bUser = cfg.Username
-	}
-	bPass := cfg.BasicPass
-	if bPass == "" {
-		bPass = cfg.Password
-	}
 	return &Client{
 		env:         env,
 		baseURL:     base,
 		messagesURL: msgBase,
 		username:    cfg.Username,
 		password:    cfg.Password,
-		basicUser:   bUser,
-		basicPass:   bPass,
+		basicUser:   strings.TrimSpace(cfg.BasicUser),
+		basicPass:   cfg.BasicPass,
 		http:        hc,
 	}, nil
 }
@@ -206,13 +198,20 @@ func (c *Client) SendDocument(ctx context.Context, kind Kind, xmlBytes []byte, d
 		return SendResponse{}, err
 	}
 	reqID := strings.TrimSpace(string(raw))
-	// Handle either plain GUID text or JSON-quoted string / {"Data":"..."} envelope.
+	// Handle either plain GUID text or JSON-quoted string / {"IsValid":true,"Data":"..."} envelope.
 	if strings.HasPrefix(reqID, "{") {
 		var env struct {
-			Data string `json:"Data"`
+			IsValid *bool    `json:"IsValid"`
+			Data    string   `json:"Data"`
+			Errors  []string `json:"Errors"`
 		}
-		if json.Unmarshal(raw, &env) == nil && env.Data != "" {
-			reqID = strings.TrimSpace(env.Data)
+		if err := json.Unmarshal(raw, &env); err == nil {
+			if env.IsValid != nil && !*env.IsValid {
+				return SendResponse{}, feapEnvelopeErr("ProcessDocument", env.Errors)
+			}
+			if env.Data != "" {
+				reqID = strings.TrimSpace(env.Data)
+			}
 		}
 	} else {
 		reqID = strings.Trim(reqID, `"`)
@@ -238,7 +237,7 @@ type ProcessResult struct {
 func (c *Client) GetProcessResult(ctx context.Context, requestID string) (ProcessResult, error) {
 	requestID = strings.TrimSpace(requestID)
 	if !isSafePathSegment(requestID) {
-		return ProcessResult{}, errors.New("ciuspt: invalid requestID")
+		return ProcessResult{}, fmt.Errorf("%w: invalid requestID", ErrInvalidInput)
 	}
 	endpoint := c.baseURL + "/api/AsyncProcessesMonitor/processDocument/result/" + url.PathEscape(requestID)
 	raw, err := c.doBearer(ctx, http.MethodGet, endpoint, "", nil)
@@ -291,17 +290,41 @@ type DocumentStatus struct {
 	Description  string `json:"description,omitempty"`
 }
 
+func (c *Client) requireMessagesConfig() error {
+	if c.messagesURL == "" {
+		return fmt.Errorf("%w: status message endpoints require MessagesURL (FE-AP Guide §8.4-8.6 uses a separate svcadmin host, not the Document Server API URL)", ErrNotConfigured)
+	}
+	if c.basicUser == "" || c.basicPass == "" {
+		return fmt.Errorf("%w: status message endpoints require dedicated BasicUser and BasicPass credentials (FE-AP Guide §8.1)", ErrNotConfigured)
+	}
+	return nil
+}
+
+func feapEnvelopeErr(op string, errs []string) error {
+	if len(errs) > 0 && strings.TrimSpace(errs[0]) != "" {
+		msg := strings.TrimSpace(errs[0])
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		return fmt.Errorf("ciuspt: FE-AP %s rejected request: %s", op, msg)
+	}
+	return fmt.Errorf("ciuspt: FE-AP %s returned IsValid=false", op)
+}
+
 // ListQueuedMessages calls GET /ListQueuedMessageIds (FE-AP Guide 8.4, Basic Auth).
 func (c *Client) ListQueuedMessages(ctx context.Context, receiverVAT, startDate string) ([]QueuedMessage, error) {
+	if err := c.requireMessagesConfig(); err != nil {
+		return nil, err
+	}
 	receiverVAT = strings.TrimSpace(receiverVAT)
 	if receiverVAT == "" {
-		return nil, errors.New("ciuspt: receiverVAT is required (e.g. PT599999993)")
+		return nil, fmt.Errorf("%w: receiverVAT is required (e.g. PT599999993)", ErrInvalidInput)
 	}
 	q := url.Values{}
 	q.Set("Receiver", receiverVAT)
 	if strings.TrimSpace(startDate) != "" {
 		if err := checkDate(strings.TrimSpace(startDate)); err != nil {
-			return nil, fmt.Errorf("ciuspt: startDate %w", err)
+			return nil, fmt.Errorf("%w: startDate %v", ErrInvalidInput, err)
 		}
 		q.Set("StartDate", strings.TrimSpace(startDate))
 	}
@@ -310,7 +333,8 @@ func (c *Client) ListQueuedMessages(ctx context.Context, receiverVAT, startDate 
 		return nil, err
 	}
 	var env struct {
-		IsValid    bool `json:"IsValid"`
+		IsValid    bool     `json:"IsValid"`
+		Errors     []string `json:"Errors"`
 		ResultData struct {
 			MessageIds []struct {
 				MessageID string `json:"MessageId"`
@@ -322,6 +346,9 @@ func (c *Client) ListQueuedMessages(ctx context.Context, receiverVAT, startDate 
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, errors.New("ciuspt: invalid JSON from ListQueuedMessageIds")
+	}
+	if !env.IsValid {
+		return nil, feapEnvelopeErr("ListQueuedMessageIds", env.Errors)
 	}
 	out := make([]QueuedMessage, 0, len(env.ResultData.MessageIds))
 	for _, m := range env.ResultData.MessageIds {
@@ -337,8 +364,11 @@ func (c *Client) ListQueuedMessages(ctx context.Context, receiverVAT, startDate 
 
 // GetMessageData retrieves one queued FE-AP status message via GET /GetMessageData (Guide 8.5, Basic Auth).
 func (c *Client) GetMessageData(ctx context.Context, receiverVAT, sender, messageID string) (MessageData, error) {
+	if err := c.requireMessagesConfig(); err != nil {
+		return MessageData{}, err
+	}
 	if strings.TrimSpace(receiverVAT) == "" || strings.TrimSpace(sender) == "" || strings.TrimSpace(messageID) == "" {
-		return MessageData{}, errors.New("ciuspt: receiverVAT, sender, and messageID are required")
+		return MessageData{}, fmt.Errorf("%w: receiverVAT, sender, and messageID are required", ErrInvalidInput)
 	}
 	q := url.Values{}
 	q.Set("Receiver", strings.TrimSpace(receiverVAT))
@@ -349,7 +379,8 @@ func (c *Client) GetMessageData(ctx context.Context, receiverVAT, sender, messag
 		return MessageData{}, err
 	}
 	var env struct {
-		IsValid    bool `json:"IsValid"`
+		IsValid    bool     `json:"IsValid"`
+		Errors     []string `json:"Errors"`
 		ResultData struct {
 			Base64Data  string `json:"Base64Data"`
 			ContentType string `json:"ContentType"`
@@ -362,6 +393,9 @@ func (c *Client) GetMessageData(ctx context.Context, receiverVAT, sender, messag
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return MessageData{}, errors.New("ciuspt: invalid JSON from GetMessageData")
+	}
+	if !env.IsValid {
+		return MessageData{}, feapEnvelopeErr("GetMessageData", env.Errors)
 	}
 	md := MessageData{
 		MessageID:   strings.TrimSpace(env.ResultData.MessageID),
@@ -383,9 +417,14 @@ func (c *Client) GetMessageData(ctx context.Context, receiverVAT, sender, messag
 }
 
 // MarkMessageProcessed acknowledges a FE-AP status message via /ChangeQueuedToProcessed (Guide 8.6, Basic Auth).
+// Note: Guide §8.6's printed HTTP sample shows GET with a JSON body, while REST clients commonly send POST;
+// this client sends POST with JSON body and inspects the IsValid envelope field.
 func (c *Client) MarkMessageProcessed(ctx context.Context, sender, receiverVAT, messageID string) error {
+	if err := c.requireMessagesConfig(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(sender) == "" || strings.TrimSpace(receiverVAT) == "" || strings.TrimSpace(messageID) == "" {
-		return errors.New("ciuspt: sender, receiverVAT, and messageID are required")
+		return fmt.Errorf("%w: sender, receiverVAT, and messageID are required", ErrInvalidInput)
 	}
 	payload, err := json.Marshal(struct {
 		Sender    string `json:"Sender"`
@@ -399,17 +438,38 @@ func (c *Client) MarkMessageProcessed(ctx context.Context, sender, receiverVAT, 
 	if err != nil {
 		return err
 	}
-	_, err = c.doBasic(ctx, http.MethodPost, c.messagesURL+"/ChangeQueuedToProcessed", payload)
-	return err
+	raw, err := c.doBasic(ctx, http.MethodPost, c.messagesURL+"/ChangeQueuedToProcessed", payload)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var env struct {
+			IsValid *bool    `json:"IsValid"`
+			Errors  []string `json:"Errors"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return errors.New("ciuspt: invalid JSON from ChangeQueuedToProcessed")
+		}
+		if env.IsValid != nil && !*env.IsValid {
+			return feapEnvelopeErr("ChangeQueuedToProcessed", env.Errors)
+		}
+	}
+	return nil
 }
 
-// ParseDocumentStatus extracts ResponseCode, Description, and DocumentID from a FE-AP ubl:DocumentStatus XML message.
+// ParseDocumentStatus extracts document-level ResponseCode, Description, and DocumentID from a
+// FE-AP ubl:DocumentStatus XML message (ignoring nested LineResponse elements so line statuses
+// never overwrite the document-level status).
 func ParseDocumentStatus(raw []byte) (DocumentStatus, bool) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	dec.Strict = true
 	dec.Entity = map[string]string{}
 	var ds DocumentStatus
-	var inResp, inDocRef bool
+	var stack []string
+	parentIs := func(grandparent, parent string) bool {
+		n := len(stack)
+		return n >= 2 && stack[n-2] == grandparent && stack[n-1] == parent
+	}
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -417,39 +477,31 @@ func ParseDocumentStatus(raw []byte) (DocumentStatus, bool) {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			switch t.Name.Local {
-			case "Response":
-				inResp = true
-			case "DocumentReference":
-				inDocRef = true
-			case "ResponseCode":
-				if inResp {
-					var v string
-					if dec.DecodeElement(&v, &t) == nil {
-						ds.ResponseCode = strings.TrimSpace(v)
-					}
+			local := t.Name.Local
+			switch {
+			case local == "ResponseCode" && parentIs("DocumentResponse", "Response") && ds.ResponseCode == "":
+				var v string
+				if dec.DecodeElement(&v, &t) == nil {
+					ds.ResponseCode = strings.TrimSpace(v)
 				}
-			case "Description":
-				if inResp && ds.Description == "" {
-					var v string
-					if dec.DecodeElement(&v, &t) == nil {
-						ds.Description = strings.TrimSpace(v)
-					}
+				continue
+			case local == "Description" && parentIs("DocumentResponse", "Response") && ds.Description == "":
+				var v string
+				if dec.DecodeElement(&v, &t) == nil {
+					ds.Description = strings.TrimSpace(v)
 				}
-			case "ID":
-				if inDocRef && ds.DocumentID == "" {
-					var v string
-					if dec.DecodeElement(&v, &t) == nil {
-						ds.DocumentID = strings.TrimSpace(v)
-					}
+				continue
+			case local == "ID" && parentIs("DocumentResponse", "DocumentReference") && ds.DocumentID == "":
+				var v string
+				if dec.DecodeElement(&v, &t) == nil {
+					ds.DocumentID = strings.TrimSpace(v)
 				}
+				continue
 			}
+			stack = append(stack, local)
 		case xml.EndElement:
-			switch t.Name.Local {
-			case "Response":
-				inResp = false
-			case "DocumentReference":
-				inDocRef = false
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
 			}
 		}
 	}

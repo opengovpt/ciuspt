@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	submitTimeout = 60 * time.Second
-	maxStoredSubs = 500
+	submitTimeout         = 60 * time.Second
+	maxStoredSubs         = 100
+	maxStoredPayloadBytes = 64 << 20 // 64 MiB total across all pending previews
 )
 
 // Submission is a validated mutating FE-AP request waiting in memory for human confirmation.
@@ -102,6 +103,13 @@ func (st *submissionStore) add(op, env string, dryRun bool, contentType string, 
 	if len(st.m) >= maxStoredSubs {
 		return Submission{}, huma.Error429TooManyRequests("too many in-memory submissions; cancel or clear entries first")
 	}
+	var totalBytes int64
+	for _, existing := range st.m {
+		totalBytes += int64(len(existing.payload))
+	}
+	if totalBytes+int64(len(e.payload)) > maxStoredPayloadBytes {
+		return Submission{}, huma.Error429TooManyRequests("pending submission memory limit (64 MiB) reached; confirm or cancel existing previews first")
+	}
 	st.m[id] = e
 	return e.Submission, nil
 }
@@ -130,12 +138,23 @@ func (st *submissionStore) list() []Submission {
 		out = append(out, e.Submission)
 	}
 	slices.SortFunc(out, func(a, b Submission) int {
-		if c := b.Expires.Compare(a.Expires); c != 0 {
+		if c := a.Expires.Compare(b.Expires); c != 0 {
 			return c
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
 	return out
+}
+
+func (st *submissionStore) hasSending() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, e := range st.m {
+		if e.Status == "sending" {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *submissionStore) remove(id string) error {
@@ -359,6 +378,10 @@ func (s *service) registerSubmissions() {
 	})))
 
 	// Human-only confirmation endpoint (approver token ONLY, never exposed via MCP).
+	type confirmIn struct {
+		ID     string `path:"id" json:"id"`
+		SHA256 string `query:"sha256" doc:"Optional expected SHA-256 hex digest to bind confirmation to the exact inspected payload."`
+	}
 	add(s, huma.Operation{
 		OperationID: "confirm-submission",
 		Method:      http.MethodPost,
@@ -366,12 +389,23 @@ func (s *service) registerSubmissions() {
 		Tags:        subTags,
 		Summary:     "Confirm and transmit a prepared submission to FE-AP (approver token only)",
 		Metadata:    map[string]any{approveMeta: true},
-	}, false, false, true, func(ctx context.Context, in *idIn) (*submissionOut, error) {
+	}, false, false, true, func(ctx context.Context, in *confirmIn) (*submissionOut, error) {
+		if in.SHA256 != "" {
+			e, err := s.submissions.get(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			if e.SHA256 != in.SHA256 {
+				return nil, huma.Error409Conflict("submission SHA-256 does not match expected digest")
+			}
+		}
 		client, entry, err := s.beginConfirm(in.ID)
 		if err != nil {
 			return nil, err
 		}
-		sendCtx, cancel := context.WithTimeout(ctx, submitTimeout)
+		// Detach from caller HTTP cancellation (e.g. closing browser tab) so an in-flight FE-AP
+		// transmission finishes cleanly and records its RequestId instead of risking duplicates.
+		sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), submitTimeout)
 		defer cancel()
 		out, serr := entry.send(sendCtx, client, entry.payload)
 		done := s.submissions.finish(in.ID, out, serr)

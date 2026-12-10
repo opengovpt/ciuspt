@@ -81,15 +81,15 @@
         </div>
         <div>
           <label for="feap-pass">Palavra-passe FE-AP (JWT)</label>
-          <input id="feap-pass" type="password" required autocomplete="current-password">
+          <input id="feap-pass" type="password" required autocomplete="off">
         </div>
         <div>
-          <label for="basic-user">Utilizador Mensagens (Basic, opcional)</label>
-          <input id="basic-user" type="text" placeholder="Igual ao utilizador JWT se omitido">
+          <label for="basic-user">Utilizador Mensagens (Basic — svcadmin, opcional)</label>
+          <input id="basic-user" type="text" placeholder="Credencial separada (Guia FE-AP §8.1)" autocomplete="off">
         </div>
         <div>
-          <label for="basic-pass">Palavra-passe Mensagens (Basic, opcional)</label>
-          <input id="basic-pass" type="password" placeholder="Igual à palavra-passe JWT se omitida">
+          <label for="basic-pass">Palavra-passe Mensagens (Basic — svcadmin, opcional)</label>
+          <input id="basic-pass" type="password" placeholder="Credencial separada (Guia FE-AP §8.1)" autocomplete="off">
         </div>
         <div class="row">
           <button type="submit" id="connect-btn">Ligar à FE-AP</button>
@@ -133,6 +133,14 @@
   <span>Projeto independente, sem ligação à eSPap, I.P.</span>
   <button type="button" id="quit" class="quiet">Terminar o ciusptd</button>
 </footer>
+<dialog id="payload-dialog" class="dialog">
+  <div class="result-head">
+    <h3 id="payload-title">XML / Payload da submissão</h3>
+    <button type="button" id="payload-close" class="quiet">Fechar</button>
+  </div>
+  <p id="payload-sha" class="small mono"></p>
+  <pre id="payload-body" class="payload-pre"></pre>
+</dialog>
 <script src="app.js"></script>
 </body>
 </html>

@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -97,14 +99,22 @@ func buildSampleCIUSXML(t *testing.T) string {
 }
 
 func TestHumanInTheLoopFEAPWorkflowAndSecurity(t *testing.T) {
-	feapSrv := httptest.NewServer(fake.New("PT599999993", "feap-pass").Handler())
+	feapSrv := httptest.NewServer(fake.NewWithOptions(fake.Options{
+		Username:  "PT599999993",
+		Password:  "feap-pass",
+		BasicUser: "msg-user",
+		BasicPass: "msg-pass",
+	}).Handler())
 	defer feapSrv.Close()
 
 	client, err := ciuspt.NewClient(ciuspt.ClientConfig{
 		Environment: ciuspt.EnvPreProd,
 		BaseURL:     feapSrv.URL,
+		MessagesURL: feapSrv.URL,
 		Username:    "PT599999993",
 		Password:    "feap-pass",
+		BasicUser:   "msg-user",
+		BasicPass:   "msg-pass",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -244,5 +254,81 @@ func TestScrubMCPErrorsStreamingAndSpoofGuard(t *testing.T) {
 	close(release)
 	if err != nil || strings.Contains(line, "PT599999993") || !strings.Contains(line, "9007199254740993") {
 		t.Fatalf("SSE scrub failed: line=%q err=%v", line, err)
+	}
+
+	// Case-variant "METHOD" spoof must return 400 (S3).
+	reqCase, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"METHOD":"subscriptions/listen","method":"tools/call"}`))
+	reqCase.Header.Set("Authorization", "Bearer "+testReader)
+	reqCase.Header.Set("Mcp-Method", "subscriptions/listen")
+	respCase, err := http.DefaultClient.Do(reqCase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respCase.Body.Close()
+	if respCase.StatusCode != http.StatusBadRequest {
+		t.Fatalf("case-variant METHOD spoof want 400, got %d", respCase.StatusCode)
+	}
+}
+
+func TestSubmissionStoreByteCapAndErrorMapping(t *testing.T) {
+	store := newSubmissionStore()
+	// Adding payloads exceeding maxStoredPayloadBytes (64 MiB) is rejected with 429.
+	big := bytes.Repeat([]byte("X"), 20<<20)
+	for i := 0; i < 3; i++ {
+		if _, err := store.add("send_document", "preprod", true, "application/xml", big, nil, nil); err != nil {
+			t.Fatalf("add %d unexpected error: %v", i, err)
+		}
+	}
+	if _, err := store.add("send_document", "preprod", true, "application/xml", big, nil, nil); err == nil {
+		t.Fatal("expected 4th 20 MiB submission to be refused over 64 MiB cap")
+	}
+
+	// App mode disables /docs.
+	_, appH := newServiceWithOpts(nil, ciuspt.EnvPreProd, testReader, testApprover, true, slog.New(slog.DiscardHandler))
+	appSrv := httptest.NewServer(appH)
+	defer appSrv.Close()
+	docsRes, err := http.Get(appSrv.URL + "/docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docsRes.Body.Close()
+	if docsRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("/docs in app mode want 404, got %d", docsRes.StatusCode)
+	}
+
+	// ErrNotConfigured maps to 412 when MessagesURL/BasicAuth not configured.
+	feapSrv := httptest.NewServer(fake.New("PT599999993", "feap-pass").Handler())
+	defer feapSrv.Close()
+	docOnly, err := ciuspt.NewClient(ciuspt.ClientConfig{
+		Environment: ciuspt.EnvPreProd,
+		BaseURL:     feapSrv.URL,
+		Username:    "PT599999993",
+		Password:    "feap-pass",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, srvH := newService(docOnly, ciuspt.EnvPreProd, testReader, testApprover, slog.New(slog.DiscardHandler))
+	apiSrv := httptest.NewServer(srvH)
+	defer apiSrv.Close()
+	msgReq, _ := http.NewRequest(http.MethodGet, apiSrv.URL+"/v1/feap/messages?receiverVat=PT599999993", nil)
+	msgReq.Header.Set("Authorization", "Bearer "+testReader)
+	msgRes, err := http.DefaultClient.Do(msgReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgRes.Body.Close()
+	if msgRes.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("unconfigured messages endpoint want 412, got %d", msgRes.StatusCode)
+	}
+
+	// SF4: readSecretFile loads trimmed secret from disk without exposing env vars.
+	sf := filepath.Join(t.TempDir(), "tok")
+	if err := os.WriteFile(sf, []byte(testReader+"\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotSec, err := readSecretFile(sf)
+	if err != nil || gotSec != testReader {
+		t.Fatalf("readSecretFile got %q err=%v", gotSec, err)
 	}
 }

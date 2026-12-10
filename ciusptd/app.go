@@ -77,26 +77,18 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 		return &exitError{code: 2, err: fmt.Errorf("unknown --env %q (use preprod or prod)", *envName)}
 	}
 	aURL, mURL := resolveFEAPEndpoints(*feapBase, *apiURL, *messagesURL)
-	for _, u := range []string{aURL, mURL} {
-		if u != "" {
-			if err := checkMCPURL(u); err != nil {
-				return &exitError{code: 2, err: fmt.Errorf("FE-AP endpoint URL %q: %w", u, err)}
-			}
-		}
+	if err := validateFEAPOverrides(env, aURL, mURL); err != nil {
+		return &exitError{code: 2, err: err}
 	}
 	custom := aURL != "" || mURL != ""
-	allCustom := aURL != "" && mURL != ""
-	if env == ciuspt.EnvProd && custom && !allCustom {
-		return &exitError{code: 2, err: errors.New("refusing to mix --env prod with partial FE-AP URL overrides; use --env preprod, --feap, or override both --api-url and --messages-url")}
-	}
-	localTest := env != ciuspt.EnvProd && allCustom && isLoopbackURL(aURL) && isLoopbackURL(mURL)
+	localTest := env != ciuspt.EnvProd && aURL != "" && isLoopbackURL(aURL) && (mURL == "" || isLoopbackURL(mURL))
 	target := string(env)
 	if *feapBase != "" {
 		target = *feapBase
 	} else if aURL != "" {
 		target = aURL
 	} else if mURL != "" {
-		target = mURL
+		target = string(env) + " + " + mURL
 	}
 	cfgSum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%t", env, aURL, mURL, *noProbe)))
 	cfgHash := hex.EncodeToString(cfgSum[:16])
@@ -129,8 +121,7 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 
 	ctx, quit := context.WithCancel(ctx)
 	defer quit()
-	s, h := newService(nil, env, secret(), secret(), log)
-	s.appMode = true
+	s, h := newServiceWithOpts(nil, env, secret(), secret(), true, log)
 
 	a := &app{
 		s:            s,
@@ -336,6 +327,9 @@ func (a *app) routes() {
 		return &none{}, nil
 	})
 	add(a.s, op("app-quit", http.MethodPost, "/v1/app/quit"), false, false, false, func(ctx context.Context, _ *none) (*none, error) {
+		if a.s.submissions.hasSending() {
+			return nil, huma.Error409Conflict("a submission is currently being transmitted to FE-AP; wait for it to finish before quitting")
+		}
 		a.quit()
 		return &none{}, nil
 	})
@@ -350,15 +344,14 @@ func answer(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (a *app) waitPenalty(ctx context.Context) {
-	if a.reentryDelay <= 0 {
+func (a *app) waitPenalty(d time.Duration) {
+	if d <= 0 {
 		return
 	}
-	t := time.NewTimer(a.reentryDelay)
+	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-t.C:
-	case <-ctx.Done():
 	case <-a.ending:
 	}
 }
@@ -440,18 +433,22 @@ func (a *app) inspectLocal(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusBadRequest, map[string]string{"detail": "XML UBL 2.1 / CIUS-PT inválido"})
 		return
 	}
-	probs := ciuspt.CheckWithOptions(doc, ciuspt.CheckOptions{StrictFEAP: in.Strict})
+	probs, total := ciuspt.CheckLimit(doc, ciuspt.CheckOptions{StrictFEAP: in.Strict}, ciuspt.DefaultMaxProblems)
 	if probs == nil {
 		probs = []ciuspt.Problem{}
 	}
 	answer(w, http.StatusOK, struct {
-		Valid    bool             `json:"valid"`
-		Problems []ciuspt.Problem `json:"problems"`
-		Summary  ciuspt.Summary   `json:"summary"`
+		Valid        bool             `json:"valid"`
+		ProblemCount int              `json:"problemCount"`
+		Truncated    bool             `json:"truncated,omitempty"`
+		Problems     []ciuspt.Problem `json:"problems"`
+		Summary      ciuspt.Summary   `json:"summary"`
 	}{
-		Valid:    len(probs) == 0,
-		Problems: probs,
-		Summary:  ciuspt.Summarize(doc),
+		Valid:        total == 0,
+		ProblemCount: total,
+		Truncated:    total > len(probs),
+		Problems:     probs,
+		Summary:      ciuspt.Summarize(doc),
 	})
 }
 
@@ -483,6 +480,14 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusBadRequest, refusal{Detail: "utilizador e palavra-passe FE-AP obrigatórios (máx. 200 carateres)"})
 		return
 	}
+	if utf8.RuneCountInString(in.BasicUser) > 200 || utf8.RuneCountInString(in.BasicPass) > 200 {
+		answer(w, http.StatusBadRequest, refusal{Detail: "credenciais Basic-Auth excedem o limite de 200 carateres"})
+		return
+	}
+	if (in.BasicUser == "") != (in.BasicPass == "") {
+		answer(w, http.StatusBadRequest, refusal{Detail: "indique ambos o utilizador e a palavra-passe Basic-Auth para a API de mensagens"})
+		return
+	}
 
 	select {
 	case a.trying <- struct{}{}:
@@ -495,13 +500,16 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, already := a.s.hasSession(); already {
+		if a.s.inReentryCooldown() {
+			a.waitPenalty(a.reentryDelay * 4)
+		}
 		tok, status, detail := a.s.verifyReentry(in.User, in.Password)
 		if status == http.StatusOK {
 			answer(w, http.StatusOK, map[string]string{"token": tok})
 			return
 		}
 		if status == http.StatusForbidden {
-			a.waitPenalty(r.Context())
+			a.waitPenalty(a.reentryDelay)
 		}
 		answer(w, status, refusal{Detail: detail})
 		return
@@ -525,7 +533,7 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		err := client.Authenticate(pctx)
 		cancel()
 		if err != nil {
-			a.waitPenalty(r.Context())
+			a.waitPenalty(a.reentryDelay)
 			answer(w, http.StatusUnauthorized, refusal{Detail: "a plataforma FE-AP recusou as credenciais ou não respondeu"})
 			return
 		}
@@ -534,7 +542,7 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 	tok, status, detail := a.s.activateSession(client, in.User, in.Password)
 	if status != http.StatusOK {
 		if status == http.StatusForbidden {
-			a.waitPenalty(r.Context())
+			a.waitPenalty(a.reentryDelay)
 		}
 		answer(w, status, refusal{Detail: detail})
 		return
@@ -573,15 +581,38 @@ func writeNote(n note) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.Marshal(n)
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(p)
-	return os.WriteFile(p, b, 0o600)
+	tmp, err := os.CreateTemp(dir, "app.json.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func readNote() (note, error) {

@@ -67,9 +67,11 @@ func (s *service) registerRoutes() {
 	}
 	type validateOut struct {
 		Body struct {
-			Valid    bool             `json:"valid"`
-			Problems []ciuspt.Problem `json:"problems"`
-			Summary  ciuspt.Summary   `json:"summary"`
+			Valid        bool             `json:"valid"`
+			ProblemCount int              `json:"problemCount"`
+			Truncated    bool             `json:"truncated,omitempty"`
+			Problems     []ciuspt.Problem `json:"problems"`
+			Summary      ciuspt.Summary   `json:"summary"`
 		}
 	}
 	add(s, huma.Operation{
@@ -83,12 +85,14 @@ func (s *service) registerRoutes() {
 		if err != nil {
 			return nil, err
 		}
-		probs := ciuspt.CheckWithOptions(doc, ciuspt.CheckOptions{StrictFEAP: in.Body.Strict})
+		probs, total := ciuspt.CheckLimit(doc, ciuspt.CheckOptions{StrictFEAP: in.Body.Strict}, ciuspt.DefaultMaxProblems)
 		if probs == nil {
 			probs = []ciuspt.Problem{}
 		}
 		out := &validateOut{}
-		out.Body.Valid = len(probs) == 0
+		out.Body.Valid = total == 0
+		out.Body.ProblemCount = total
+		out.Body.Truncated = total > len(probs)
 		out.Body.Problems = probs
 		out.Body.Summary = ciuspt.Summarize(doc)
 		return out, nil

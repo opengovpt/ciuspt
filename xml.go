@@ -5,10 +5,141 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
+
+type ublElemSpec struct {
+	space      string
+	local      string
+	repeatable bool
+}
+
+var invoiceRootOrder = []ublElemSpec{
+	{NSExt, "UBLExtensions", false},
+	{NSCBC, "UBLVersionID", false},
+	{NSCBC, "CustomizationID", false},
+	{NSCBC, "ProfileID", false},
+	{NSCBC, "ProfileExecutionID", false},
+	{NSCBC, "ID", false},
+	{NSCBC, "CopyIndicator", false},
+	{NSCBC, "UUID", false},
+	{NSCBC, "IssueDate", false},
+	{NSCBC, "IssueTime", false},
+	{NSCBC, "DueDate", false},
+	{NSCBC, "InvoiceTypeCode", false},
+	{NSCBC, "Note", true},
+	{NSCBC, "TaxPointDate", false},
+	{NSCBC, "DocumentCurrencyCode", false},
+	{NSCBC, "TaxCurrencyCode", false},
+	{NSCBC, "PricingCurrencyCode", false},
+	{NSCBC, "PaymentCurrencyCode", false},
+	{NSCBC, "PaymentAlternativeCurrencyCode", false},
+	{NSCBC, "AccountingCostCode", false},
+	{NSCBC, "AccountingCost", false},
+	{NSCBC, "LineCountNumeric", false},
+	{NSCBC, "BuyerReference", false},
+	{NSCAC, "InvoicePeriod", true},
+	{NSCAC, "OrderReference", false},
+	{NSCAC, "BillingReference", true},
+	{NSCAC, "DespatchDocumentReference", true},
+	{NSCAC, "ReceiptDocumentReference", true},
+	{NSCAC, "StatementDocumentReference", true},
+	{NSCAC, "OriginatorDocumentReference", true},
+	{NSCAC, "ContractDocumentReference", true},
+	{NSCAC, "AdditionalDocumentReference", true},
+	{NSCAC, "ProjectReference", true},
+	{NSCAC, "Signature", true},
+	{NSCAC, "AccountingSupplierParty", false},
+	{NSCAC, "AccountingCustomerParty", false},
+	{NSCAC, "PayeeParty", false},
+	{NSCAC, "BuyerCustomerParty", false},
+	{NSCAC, "SellerSupplierParty", false},
+	{NSCAC, "TaxRepresentativeParty", false},
+	{NSCAC, "Delivery", true},
+	{NSCAC, "DeliveryTerms", false},
+	{NSCAC, "PaymentMeans", true},
+	{NSCAC, "PaymentTerms", true},
+	{NSCAC, "PrepaidPayment", true},
+	{NSCAC, "AllowanceCharge", true},
+	{NSCAC, "TaxExchangeRate", false},
+	{NSCAC, "PricingExchangeRate", false},
+	{NSCAC, "PaymentExchangeRate", false},
+	{NSCAC, "PaymentAlternativeExchangeRate", false},
+	{NSCAC, "TaxTotal", true},
+	{NSCAC, "WithholdingTaxTotal", true},
+	{NSCAC, "LegalMonetaryTotal", false},
+	{NSCAC, "InvoiceLine", true},
+}
+
+var creditNoteRootOrder = []ublElemSpec{
+	{NSExt, "UBLExtensions", false},
+	{NSCBC, "UBLVersionID", false},
+	{NSCBC, "CustomizationID", false},
+	{NSCBC, "ProfileID", false},
+	{NSCBC, "ProfileExecutionID", false},
+	{NSCBC, "ID", false},
+	{NSCBC, "CopyIndicator", false},
+	{NSCBC, "UUID", false},
+	{NSCBC, "IssueDate", false},
+	{NSCBC, "IssueTime", false},
+	{NSCBC, "TaxPointDate", false},
+	{NSCBC, "CreditNoteTypeCode", false},
+	{NSCBC, "Note", true},
+	{NSCBC, "DocumentCurrencyCode", false},
+	{NSCBC, "TaxCurrencyCode", false},
+	{NSCBC, "PricingCurrencyCode", false},
+	{NSCBC, "PaymentCurrencyCode", false},
+	{NSCBC, "PaymentAlternativeCurrencyCode", false},
+	{NSCBC, "AccountingCostCode", false},
+	{NSCBC, "AccountingCost", false},
+	{NSCBC, "LineCountNumeric", false},
+	{NSCBC, "BuyerReference", false},
+	{NSCAC, "InvoicePeriod", true},
+	{NSCAC, "DiscrepancyResponse", true},
+	{NSCAC, "OrderReference", false},
+	{NSCAC, "BillingReference", true},
+	{NSCAC, "DespatchDocumentReference", true},
+	{NSCAC, "ReceiptDocumentReference", true},
+	{NSCAC, "ContractDocumentReference", true},
+	{NSCAC, "AdditionalDocumentReference", true},
+	{NSCAC, "StatementDocumentReference", true},
+	{NSCAC, "OriginatorDocumentReference", true},
+	{NSCAC, "Signature", true},
+	{NSCAC, "AccountingSupplierParty", false},
+	{NSCAC, "AccountingCustomerParty", false},
+	{NSCAC, "PayeeParty", false},
+	{NSCAC, "BuyerCustomerParty", false},
+	{NSCAC, "SellerSupplierParty", false},
+	{NSCAC, "TaxRepresentativeParty", false},
+	{NSCAC, "Delivery", true},
+	{NSCAC, "DeliveryTerms", true},
+	{NSCAC, "PaymentMeans", true},
+	{NSCAC, "PaymentTerms", true},
+	{NSCAC, "TaxExchangeRate", false},
+	{NSCAC, "PricingExchangeRate", false},
+	{NSCAC, "PaymentExchangeRate", false},
+	{NSCAC, "PaymentAlternativeExchangeRate", false},
+	{NSCAC, "AllowanceCharge", true},
+	{NSCAC, "TaxTotal", true},
+	{NSCAC, "LegalMonetaryTotal", false},
+	{NSCAC, "CreditNoteLine", true},
+}
+
+func lookupRootOrder(kind Kind, name xml.Name) (int, bool, bool) {
+	specs := invoiceRootOrder
+	if kind == KindCreditNote {
+		specs = creditNoteRootOrder
+	}
+	for i, sp := range specs {
+		if sp.local == name.Local && sp.space == name.Space {
+			return i, sp.repeatable, true
+		}
+	}
+	return -1, false, false
+}
 
 // Read parses a CIUS-PT 2.1.1 UBL 2.1 Invoice or CreditNote XML document up to DefaultMaxBytes.
 func Read(r io.Reader) (*Document, error) {
@@ -20,11 +151,15 @@ func ReadMax(r io.Reader, maxBytes int64) (*Document, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBytes
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	limit := maxBytes + 1
+	if maxBytes == math.MaxInt64 {
+		limit = math.MaxInt64
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, limit))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformedXML, err)
 	}
-	if int64(len(raw)) > maxBytes {
+	if maxBytes < math.MaxInt64 && int64(len(raw)) > maxBytes {
 		return nil, ErrTooLarge
 	}
 	utf8Bytes, err := decodeXMLCharset(raw)
@@ -71,7 +206,8 @@ parsedRoot:
 		return nil, fmt.Errorf("%w: root element must be UBL 2.1 Invoice or CreditNote", ErrMalformedXML)
 	}
 
-	tree, err := readNode(dec, root, 0)
+	nodeCount := 0
+	tree, err := readRootNode(dec, root, doc.Kind, &nodeCount)
 	if err != nil {
 		return nil, err
 	}
@@ -152,14 +288,64 @@ func (n *xmlNode) amount(local string) (Amount, bool) {
 	if c == nil {
 		return Amount{}, false
 	}
-	return Amount{Value: strings.TrimSpace(c.text), CurrencyID: strings.TrimSpace(c.attr("currencyID"))}, true
+	return Amount{Value: c.text, CurrencyID: c.attr("currencyID")}, true
 }
 
-const maxXMLDepth = 32
+const (
+	maxXMLDepth = 32
+	maxXMLNodes = 100000
+)
 
-func readNode(dec *xml.Decoder, start xml.StartElement, depth int) (*xmlNode, error) {
+func readRootNode(dec *xml.Decoder, start xml.StartElement, kind Kind, count *int) (*xmlNode, error) {
+	*count++
+	node := &xmlNode{name: start.Name}
+	lastOrder := -1
+	seen := make(map[int]bool)
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: unexpected EOF inside <%s>", ErrMalformedXML, start.Name.Local)
+		}
+		switch t := tok.(type) {
+		case xml.EndElement:
+			return node, nil
+		case xml.CharData:
+			if len(bytes.Trim(t, " \t\r\n")) > 0 {
+				return nil, fmt.Errorf("%w: unexpected character data inside <%s>", ErrMalformedXML, start.Name.Local)
+			}
+		case xml.Comment:
+			continue
+		case xml.Directive, xml.ProcInst:
+			return nil, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside document", ErrMalformedXML)
+		case xml.StartElement:
+			idx, repeatable, ok := lookupRootOrder(kind, t.Name)
+			if !ok {
+				return nil, fmt.Errorf("%w: unexpected UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			}
+			if idx < lastOrder {
+				return nil, fmt.Errorf("%w: out-of-order UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			}
+			if !repeatable && seen[idx] {
+				return nil, fmt.Errorf("%w: duplicate UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			}
+			seen[idx] = true
+			lastOrder = idx
+			child, err := readNode(dec, t, 1, count)
+			if err != nil {
+				return nil, err
+			}
+			node.children = append(node.children, child)
+		}
+	}
+}
+
+func readNode(dec *xml.Decoder, start xml.StartElement, depth int, count *int) (*xmlNode, error) {
 	if depth > maxXMLDepth {
 		return nil, fmt.Errorf("%w: XML nesting exceeds maximum depth", ErrMalformedXML)
+	}
+	*count++
+	if *count > maxXMLNodes {
+		return nil, fmt.Errorf("%w: XML element count exceeds safety limit", ErrMalformedXML)
 	}
 	node := &xmlNode{name: start.Name}
 	if len(start.Attr) > 0 {
@@ -188,7 +374,7 @@ func readNode(dec *xml.Decoder, start xml.StartElement, depth int) (*xmlNode, er
 		case xml.Directive, xml.ProcInst:
 			return nil, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside document", ErrMalformedXML)
 		case xml.StartElement:
-			child, err := readNode(dec, t, depth+1)
+			child, err := readNode(dec, t, depth+1, count)
 			if err != nil {
 				return nil, err
 			}
@@ -198,22 +384,22 @@ func readNode(dec *xml.Decoder, start xml.StartElement, depth int) (*xmlNode, er
 }
 
 func populateDocument(doc *Document, root *xmlNode) {
-	doc.CustomizationID = strings.TrimSpace(root.cbc("CustomizationID"))
+	doc.CustomizationID = root.cbc("CustomizationID")
 	doc.ProfileID = root.cbc("ProfileID")
 	doc.ID = root.cbc("ID")
-	doc.IssueDate = strings.TrimSpace(root.cbc("IssueDate"))
-	doc.DueDate = strings.TrimSpace(root.cbc("DueDate"))
+	doc.IssueDate = root.cbc("IssueDate")
+	doc.DueDate = root.cbc("DueDate")
 	if doc.Kind == KindInvoice {
-		doc.TypeCode = strings.TrimSpace(root.cbc("InvoiceTypeCode"))
+		doc.TypeCode = root.cbc("InvoiceTypeCode")
 	} else {
-		doc.TypeCode = strings.TrimSpace(root.cbc("CreditNoteTypeCode"))
+		doc.TypeCode = root.cbc("CreditNoteTypeCode")
 	}
 	for _, n := range root.all(NSCBC, "Note") {
 		doc.Notes = append(doc.Notes, n.text)
 	}
-	doc.TaxPointDate = strings.TrimSpace(root.cbc("TaxPointDate"))
-	doc.DocumentCurrencyCode = strings.TrimSpace(root.cbc("DocumentCurrencyCode"))
-	doc.TaxCurrencyCode = strings.TrimSpace(root.cbc("TaxCurrencyCode"))
+	doc.TaxPointDate = root.cbc("TaxPointDate")
+	doc.DocumentCurrencyCode = root.cbc("DocumentCurrencyCode")
+	doc.TaxCurrencyCode = root.cbc("TaxCurrencyCode")
 	doc.AccountingCost = root.cbc("AccountingCost")
 	doc.BuyerReference = root.cbc("BuyerReference")
 
@@ -435,8 +621,8 @@ func populateDocument(doc *Document, root *xmlNode) {
 			AccountingCost: ln.cbc("AccountingCost"),
 		}
 		if q := ln.first(NSCBC, qtyTag); q != nil {
-			line.Quantity = strings.TrimSpace(q.text)
-			line.UnitCode = strings.TrimSpace(q.attr("unitCode"))
+			line.Quantity = q.text
+			line.UnitCode = q.attr("unitCode")
 		}
 		if a, ok := ln.amount("LineExtensionAmount"); ok {
 			line.LineExtensionAmount = a
@@ -502,8 +688,8 @@ func populateDocument(doc *Document, root *xmlNode) {
 				price.PriceAmount = a
 			}
 			if bq := pr.first(NSCBC, "BaseQuantity"); bq != nil {
-				price.BaseQuantity = strings.TrimSpace(bq.text)
-				price.BaseQuantityUnitCode = strings.TrimSpace(bq.attr("unitCode"))
+				price.BaseQuantity = bq.text
+				price.BaseQuantityUnitCode = bq.attr("unitCode")
 			}
 			if ac := pr.first(NSCAC, "AllowanceCharge"); ac != nil {
 				parsed := parseAllowanceCharge(ac)
@@ -604,13 +790,13 @@ func parseAllowanceCharge(n *xmlNode) AllowanceCharge {
 
 func parseTaxCategory(n *xmlNode) TaxCategory {
 	tc := TaxCategory{
-		ID:                  strings.TrimSpace(n.cbc("ID")),
-		Percent:             strings.TrimSpace(n.cbc("Percent")),
-		ExemptionReasonCode: strings.TrimSpace(n.cbc("TaxExemptionReasonCode")),
+		ID:                  n.cbc("ID"),
+		Percent:             n.cbc("Percent"),
+		ExemptionReasonCode: n.cbc("TaxExemptionReasonCode"),
 		ExemptionReason:     n.cbc("TaxExemptionReason"),
 	}
 	if ts := n.first(NSCAC, "TaxScheme"); ts != nil {
-		tc.TaxSchemeID = strings.TrimSpace(ts.cbc("ID"))
+		tc.TaxSchemeID = ts.cbc("ID")
 	}
 	return tc
 }
@@ -641,19 +827,26 @@ func Write(w io.Writer, doc *Document) error {
 	}
 	writeTextElem(&buf, "  ", "cbc:ID", doc.ID, nil)
 	writeTextElem(&buf, "  ", "cbc:IssueDate", doc.IssueDate, nil)
-	if doc.Kind != KindCreditNote && doc.DueDate != "" {
-		writeTextElem(&buf, "  ", "cbc:DueDate", doc.DueDate, nil)
-	}
 	if doc.Kind == KindCreditNote {
+		// UBL 2.1 CreditNote schema requires TaxPointDate BEFORE CreditNoteTypeCode (and has no cbc:DueDate).
+		if doc.TaxPointDate != "" {
+			writeTextElem(&buf, "  ", "cbc:TaxPointDate", doc.TaxPointDate, nil)
+		}
 		writeTextElem(&buf, "  ", "cbc:CreditNoteTypeCode", doc.TypeCode, nil)
+		for _, note := range doc.Notes {
+			writeTextElem(&buf, "  ", "cbc:Note", note, nil)
+		}
 	} else {
+		if doc.DueDate != "" {
+			writeTextElem(&buf, "  ", "cbc:DueDate", doc.DueDate, nil)
+		}
 		writeTextElem(&buf, "  ", "cbc:InvoiceTypeCode", doc.TypeCode, nil)
-	}
-	for _, note := range doc.Notes {
-		writeTextElem(&buf, "  ", "cbc:Note", note, nil)
-	}
-	if doc.TaxPointDate != "" {
-		writeTextElem(&buf, "  ", "cbc:TaxPointDate", doc.TaxPointDate, nil)
+		for _, note := range doc.Notes {
+			writeTextElem(&buf, "  ", "cbc:Note", note, nil)
+		}
+		if doc.TaxPointDate != "" {
+			writeTextElem(&buf, "  ", "cbc:TaxPointDate", doc.TaxPointDate, nil)
+		}
 	}
 	writeTextElem(&buf, "  ", "cbc:DocumentCurrencyCode", cur, nil)
 	if doc.TaxCurrencyCode != "" {
@@ -698,7 +891,7 @@ func Write(w io.Writer, doc *Document) error {
 		writeTextElem(&buf, "    ", "cbc:ID", doc.ReceiptDocumentReferenceID, nil)
 		buf.WriteString("  </cac:ReceiptDocumentReference>\n")
 	}
-	if doc.OriginatorDocumentRefID != "" {
+	if doc.Kind != KindCreditNote && doc.OriginatorDocumentRefID != "" {
 		buf.WriteString("  <cac:OriginatorDocumentReference>\n")
 		writeTextElem(&buf, "    ", "cbc:ID", doc.OriginatorDocumentRefID, nil)
 		buf.WriteString("  </cac:OriginatorDocumentReference>\n")
@@ -736,7 +929,13 @@ func Write(w io.Writer, doc *Document) error {
 		}
 		buf.WriteString("  </cac:AdditionalDocumentReference>\n")
 	}
-	if doc.ProjectReferenceID != "" {
+	if doc.Kind == KindCreditNote && doc.OriginatorDocumentRefID != "" {
+		// UBL 2.1 CreditNote schema requires OriginatorDocumentReference AFTER AdditionalDocumentReference.
+		buf.WriteString("  <cac:OriginatorDocumentReference>\n")
+		writeTextElem(&buf, "    ", "cbc:ID", doc.OriginatorDocumentRefID, nil)
+		buf.WriteString("  </cac:OriginatorDocumentReference>\n")
+	}
+	if doc.Kind != KindCreditNote && doc.ProjectReferenceID != "" {
 		buf.WriteString("  <cac:ProjectReference>\n")
 		writeTextElem(&buf, "    ", "cbc:ID", doc.ProjectReferenceID, nil)
 		buf.WriteString("  </cac:ProjectReference>\n")
@@ -1165,11 +1364,16 @@ func decodeXMLCharset(raw []byte) ([]byte, error) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	enc := strings.ToLower(strings.TrimSpace(detectXMLEncoding(raw)))
 	switch enc {
-	case "", "utf-8", "utf8":
+	case "", "utf-8":
 		if !utf8.Valid(raw) {
 			return nil, fmt.Errorf("%w: invalid UTF-8 byte sequence", ErrMalformedXML)
 		}
 		return raw, nil
+	case "utf8":
+		if !utf8.Valid(raw) {
+			return nil, fmt.Errorf("%w: invalid UTF-8 byte sequence", ErrMalformedXML)
+		}
+		return rewriteEncodingDecl(raw), nil
 	case "windows-1252", "cp1252":
 		out, err := decodeSingleByte(raw, cp1252Table)
 		if err != nil {

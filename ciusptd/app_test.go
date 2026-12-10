@@ -18,12 +18,26 @@ import (
 )
 
 func TestAppConnectReentryLockoutDisconnectAndProdGuard(t *testing.T) {
-	// Refuse mixing --env prod with partial URL override.
+	// Refuse mixing --env prod with loopback URL override.
 	err := runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
 		"--addr", "127.0.0.1:0", "--env", "prod", "--api-url", "http://127.0.0.1:8081", "--no-browser",
 	}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "partial FE-AP URL overrides") {
-		t.Fatalf("expected partial prod override refusal, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "loopback or pre-production") {
+		t.Fatalf("expected prod loopback override refusal, got %v", err)
+	}
+	// Refuse pointing --env preprod at production FE-AP hosts (SF9).
+	err = runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
+		"--addr", "127.0.0.1:0", "--env", "preprod", "--feap", "https://svc.feap.gov.pt/Doc.WebApi.Services", "--no-browser",
+	}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "production FE-AP host") {
+		t.Fatalf("expected preprod-to-prod refusal, got %v", err)
+	}
+	// B3: validateFEAPOverrides allows --env prod with HTTPS --messages-url (e.g. svcadmin.feap.gov.pt).
+	if err := validateFEAPOverrides(ciuspt.EnvProd, "", "https://svcadmin.feap.gov.pt"); err != nil {
+		t.Fatalf("expected --env prod with HTTPS messages-url to be allowed, got %v", err)
+	}
+	if err := validateFEAPOverrides(ciuspt.EnvProd, "", "http://svcadmin.feap.gov.pt"); err == nil {
+		t.Fatal("expected --env prod with HTTP messages-url to be refused")
 	}
 
 	feapSrv := httptest.NewServer(fake.New("PT599999993", "feap-secret").Handler())
@@ -182,5 +196,36 @@ func TestAppPageHasNoHTMLSinksAndProdFirst(t *testing.T) {
 	_, status, _ := s.verifyReentry("u", "p")
 	if status != http.StatusConflict {
 		t.Fatalf("verifyReentry while disconnected want 409, got %d", status)
+	}
+
+	// SF8: After 5 failed re-entry guesses, cooldown is active (throttling brute force),
+	// yet the legitimate owner supplying valid credentials is NEVER locked out!
+	c, err := ciuspt.NewClient(ciuspt.ClientConfig{Environment: ciuspt.EnvPreProd, Username: "u", Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, status, _ := s.activateSession(c, "u", "p")
+	if status != http.StatusOK || tok == "" {
+		t.Fatalf("activateSession failed: status=%d", status)
+	}
+	for i := 0; i < maxReentryFailures; i++ {
+		_, st, _ := s.verifyReentry("u", "wrong")
+		want := http.StatusForbidden
+		if i == maxReentryFailures-1 {
+			want = http.StatusTooManyRequests
+		}
+		if st != want {
+			t.Fatalf("wrong guess %d want %d, got %d", i, want, st)
+		}
+	}
+	if !s.inReentryCooldown() {
+		t.Fatal("expected reentry cooldown to be active after 5 failures")
+	}
+	gotTok, st, _ := s.verifyReentry("u", "p")
+	if st != http.StatusOK || gotTok != tok {
+		t.Fatalf("valid credentials must succeed during cooldown: status=%d", st)
+	}
+	if s.inReentryCooldown() {
+		t.Fatal("expected cooldown to clear after valid credentials")
 	}
 }

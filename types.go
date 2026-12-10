@@ -23,9 +23,13 @@ const (
 	NSCreditNote = "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"
 	NSCAC        = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
 	NSCBC        = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
+	NSExt        = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2"
 
 	// DefaultMaxBytes caps Read XML input size at 16 MiB (accommodating embedded PDFs up to 5 MiB).
 	DefaultMaxBytes int64 = 16 << 20
+
+	// DefaultMaxProblems caps the number of Problem entries returned by Check.
+	DefaultMaxProblems = 1000
 )
 
 // Kind identifies whether a CIUS-PT UBL 2.1 document is an Invoice (including Debit Notes) or CreditNote.
@@ -50,8 +54,10 @@ const (
 )
 
 var (
-	ErrTooLarge     = errors.New("ciuspt: input exceeds maximum allowed size")
-	ErrMalformedXML = errors.New("ciuspt: malformed UBL 2.1 XML")
+	ErrTooLarge      = errors.New("ciuspt: input exceeds maximum allowed size")
+	ErrMalformedXML  = errors.New("ciuspt: malformed UBL 2.1 XML")
+	ErrInvalidInput  = errors.New("ciuspt: invalid input")
+	ErrNotConfigured = errors.New("ciuspt: FE-AP endpoint or credentials not configured")
 )
 
 // Document represents a CIUS-PT 2.1.1 UBL 2.1 Invoice (including Debit Note) or CreditNote.

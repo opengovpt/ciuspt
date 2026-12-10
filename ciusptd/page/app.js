@@ -184,7 +184,9 @@ function renderSubmissions(subs) {
 
     const dl = el('dl', null, 'metrics');
     addMetric(dl, 'Ambiente', sub.environment);
-    addMetric(dl, 'SHA-256', sub.sha256.slice(0, 16) + '…');
+    const shaWrap = el('div', null, 'metric');
+    shaWrap.append(el('dt', 'SHA-256 (integral)'), el('dd', sub.sha256, 'sha-full'));
+    dl.append(shaWrap);
     if (sub.summary) {
       addMetric(dl, 'Documento', sub.summary.id);
       addMetric(dl, 'Entidade pública', sub.summary.customerName + ' (' + sub.summary.customerVat + ')');
@@ -204,24 +206,29 @@ function renderSubmissions(subs) {
     if (sub.status === 'pending') {
       const inspectBtn = el('button', 'Ver XML/Payload', 'quiet');
       inspectBtn.type = 'button';
-      const pre = el('pre', '');
-      pre.hidden = true;
       inspectBtn.addEventListener('click', async () => {
-        if (!pre.hidden) { pre.hidden = true; return; }
-        const r = await approverFetch('GET', sub.payloadUrl);
-        pre.textContent = r.ok ? await r.text() : 'Erro ao carregar payload (' + r.status + ')';
-        pre.hidden = false;
+        const dlg = $('payload-dialog');
+        $('payload-title').textContent = sub.operation + ' · ' + sub.id;
+        $('payload-sha').textContent = 'SHA-256: ' + sub.sha256;
+        $('payload-body').textContent = 'A carregar payload…';
+        if (!dlg.open) dlg.showModal();
+        try {
+          const r = await approverFetch('GET', sub.payloadUrl);
+          $('payload-body').textContent = r.ok ? await r.text() : 'Erro ao carregar payload (' + r.status + ')';
+        } catch (e) {
+          $('payload-body').textContent = 'O ciusptd não respondeu.';
+        }
       });
 
       const confirmBtn = el('button', sub.environment === 'prod' ? 'Confirmar envio em PRODUÇÃO' : 'Confirmar envio para FE-AP', sub.environment === 'prod' ? 'danger' : '');
       confirmBtn.type = 'button';
       confirmBtn.addEventListener('click', async () => {
         const msg = sub.environment === 'prod'
-          ? 'CONFIRMAÇÃO DE PRODUÇÃO: enviar ' + sub.operation + ' (SHA-256 ' + sub.sha256.slice(0, 12) + '…) para a FE-AP em PRODUÇÃO?'
+          ? 'CONFIRMAÇÃO DE PRODUÇÃO: enviar ' + sub.operation + ' (SHA-256 ' + sub.sha256 + ') para a FE-AP em PRODUÇÃO?'
           : 'Confirmar envio de ' + sub.operation + ' para ' + sub.environment + '?';
         if (!confirm(msg)) return;
         confirmBtn.disabled = true;
-        await approverFetch('POST', sub.confirmUrl);
+        await approverFetch('POST', sub.confirmUrl + '?sha256=' + encodeURIComponent(sub.sha256));
         await pollSession();
       });
 
@@ -233,7 +240,7 @@ function renderSubmissions(subs) {
       });
 
       actions.append(inspectBtn, confirmBtn, cancelBtn);
-      card.append(actions, pre);
+      card.append(actions);
     } else if (sub.status !== 'sending') {
       const delBtn = el('button', 'Remover', 'quiet');
       delBtn.type = 'button';
@@ -380,6 +387,11 @@ for (const b of document.querySelectorAll('[data-copy]')) {
     } catch (e) {}
   });
 }
+
+$('payload-close').addEventListener('click', () => {
+  const dlg = $('payload-dialog');
+  if (dlg.open) dlg.close();
+});
 
 pollSession();
 setInterval(pollSession, 2500);

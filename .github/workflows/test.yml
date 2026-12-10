@@ -24,3 +24,27 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
+
+  xsd:
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install xmllint and fetch SHA-256-verified OASIS UBL 2.1 XSDs
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libxml2-utils unzip
+          mkdir -p "$RUNNER_TEMP/ubl21"
+          curl -fsSL -o "$RUNNER_TEMP/ubl21/UBL-2.1.zip" https://docs.oasis-open.org/ubl/os-UBL-2.1/UBL-2.1.zip
+          echo "60b80d76394a8a2add90723ecb8e0e2e9d826775de9749df37a72d60703f86ed  $RUNNER_TEMP/ubl21/UBL-2.1.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/ubl21/UBL-2.1.zip" 'xsd/*' -d "$RUNNER_TEMP/ubl21"
+      - name: Validate generated UBL 2.1 Invoice and CreditNote against OASIS XSDs
+        env:
+          UBL_XSD_DIR: ${{ runner.temp }}/ubl21/xsd/maindoc
+        run: go test -v -run TestTheSchema .

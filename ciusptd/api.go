@@ -99,8 +99,15 @@ type service struct {
 }
 
 func newService(client *ciuspt.Client, env ciuspt.Environment, reader, approver string, log *slog.Logger) (*service, http.Handler) {
+	return newServiceWithOpts(client, env, reader, approver, false, log)
+}
+
+func newServiceWithOpts(client *ciuspt.Client, env ciuspt.Environment, reader, approver string, appMode bool, log *slog.Logger) (*service, http.Handler) {
 	mux := http.NewServeMux()
 	cfg := huma.DefaultConfig("ciusptd", version())
+	if appMode {
+		cfg.DocsPath = ""
+	}
 	cfg.Info.Description = "HTTP API (OpenAPI) and MCP server for Portugal's CIUS-PT 2.1.1 UBL 2.1 electronic invoices and eSPap FE-AP. Offline validation/building and FE-AP status reads answer directly; transmitting to FE-AP requires human confirmation with the separate approver token."
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"bearer": {Type: "http", Scheme: "bearer"},
@@ -113,6 +120,7 @@ func newService(client *ciuspt.Client, env ciuspt.Environment, reader, approver 
 		env:         env,
 		reader:      reader,
 		approver:    approver,
+		appMode:     appMode,
 		submissions: newSubmissionStore(),
 		mux:         mux,
 		api:         api,
@@ -170,25 +178,33 @@ func (s *service) verifyReentry(user, password string) (token string, status int
 
 func (s *service) verifyReentryLocked(user, password string) (token string, status int, detail string) {
 	now := time.Now()
-	if now.Before(s.reentryLockedUntil) {
-		return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
-	}
 	uh := sha256.Sum256([]byte(user))
 	ph := sha256.Sum256([]byte(password))
 	uOK := subtle.ConstantTimeCompare(uh[:], s.userHash[:])
 	pOK := subtle.ConstantTimeCompare(ph[:], s.passHash[:])
-	if (uOK & pOK) != 1 {
-		s.failedReentries++
-		if s.failedReentries >= maxReentryFailures {
-			s.reentryLockedUntil = now.Add(reentryLockout)
-			s.failedReentries = 0
-			return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
-		}
-		return "", http.StatusForbidden, "invalid FE-AP credentials for the active session"
+	if (uOK & pOK) == 1 {
+		// Always allow valid credentials (after the caller's serialized penalty if in cooldown)
+		// so an unauthenticated local process cannot permanently lock the user out.
+		s.failedReentries = 0
+		s.reentryLockedUntil = time.Time{}
+		return s.approver, http.StatusOK, ""
 	}
-	s.failedReentries = 0
-	s.reentryLockedUntil = time.Time{}
-	return s.approver, http.StatusOK, ""
+	if now.Before(s.reentryLockedUntil) {
+		return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait before trying again"
+	}
+	s.failedReentries++
+	if s.failedReentries >= maxReentryFailures {
+		s.reentryLockedUntil = now.Add(reentryLockout)
+		s.failedReentries = 0
+		return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait before trying again"
+	}
+	return "", http.StatusForbidden, "invalid FE-AP credentials for the active session"
+}
+
+func (s *service) inReentryCooldown() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return time.Now().Before(s.reentryLockedUntil)
 }
 
 func (s *service) activateSession(c *ciuspt.Client, user, password string) (token string, status int, detail string) {
@@ -462,6 +478,12 @@ func (s *service) httpError(err error) error {
 		}
 		return huma.Error422UnprocessableEntity("CIUS-PT 2.1.1 validation failed", details...)
 	}
+	if errors.Is(err, ciuspt.ErrInvalidInput) {
+		return huma.Error422UnprocessableEntity(err.Error())
+	}
+	if errors.Is(err, ciuspt.ErrNotConfigured) {
+		return huma.Error412PreconditionFailed(err.Error())
+	}
 	if errors.Is(err, ciuspt.ErrMalformedXML) {
 		if strings.Contains(err.Error(), "unsupported XML character encoding") {
 			return huma.Error400BadRequest("unsupported XML character encoding")
@@ -499,10 +521,7 @@ func scrubMCPErrors(next http.Handler) http.Handler {
 				return
 			}
 			if isListenHeader {
-				var env struct {
-					Method string `json:"method"`
-				}
-				if err := json.Unmarshal(raw, &env); err != nil || env.Method != "subscriptions/listen" {
+				if !isExactListenRequest(raw) {
 					http.Error(w, "invalid JSON-RPC request", http.StatusBadRequest)
 					return
 				}
@@ -513,6 +532,30 @@ func scrubMCPErrors(next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 		sw.finish()
 	})
+}
+
+func isExactListenRequest(raw []byte) bool {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return false
+	}
+	methodCount := 0
+	for k := range obj {
+		if strings.EqualFold(k, "method") {
+			if k != "method" {
+				return false
+			}
+			methodCount++
+		}
+	}
+	if methodCount != 1 {
+		return false
+	}
+	var m string
+	if err := json.Unmarshal(obj["method"], &m); err != nil {
+		return false
+	}
+	return m == "subscriptions/listen"
 }
 
 type mcpScrubWriter struct {

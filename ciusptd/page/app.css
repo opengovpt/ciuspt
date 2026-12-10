@@ -110,3 +110,24 @@ code { font-size: .9em; }
 footer { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding-top: 1.5rem; padding-bottom: 2rem; color: var(--muted); font-size: .875rem; }
 footer button { margin-left: auto; }
 [hidden] { display: none !important; }
+
+.dialog {
+  width: min(840px, 94vw);
+  max-height: 86vh;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  padding: 1.25rem;
+}
+.dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+.payload-pre {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 0.85rem;
+  overflow: auto;
+  max-height: 60vh;
+  font-size: 0.82rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.sha-full { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }

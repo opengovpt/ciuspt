@@ -133,19 +133,32 @@ func ValidateEmail(s string) bool {
 	return strings.Contains(domain, ".") && !strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".")
 }
 
-// Check validates doc against official CIUS-PT 2.1.1 / EN 16931 Schematron rules.
+// Check validates doc against core CIUS-PT 2.1.1 / EN 16931 rules (at most DefaultMaxProblems returned).
 func Check(doc *Document) Problems {
 	return CheckWithOptions(doc, CheckOptions{})
 }
 
-// CheckWithOptions validates doc against CIUS-PT 2.1.1 rules and optional FE-AP Section 5 checks.
+// CheckWithOptions validates doc against core CIUS-PT 2.1.1 rules and optional FE-AP Section 5 checks.
 func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
+	ps, _ := CheckLimit(doc, opts, DefaultMaxProblems)
+	return ps
+}
+
+// CheckLimit validates doc and returns up to maxProblems violations together with the total count.
+func CheckLimit(doc *Document, opts CheckOptions, maxProblems int) (Problems, int) {
+	if maxProblems <= 0 {
+		maxProblems = DefaultMaxProblems
+	}
 	var ps Problems
+	total := 0
 	if doc == nil {
-		return Problems{{Field: "document", Message: "document is nil"}}
+		return Problems{{Field: "document", Message: "document is nil"}}, 1
 	}
 	add := func(rule, field, msg string) {
-		ps = append(ps, Problem{Rule: rule, Field: field, Message: msg})
+		total++
+		if len(ps) < maxProblems {
+			ps = append(ps, Problem{Rule: rule, Field: field, Message: msg})
+		}
 	}
 
 	if doc.Kind != KindInvoice && doc.Kind != KindCreditNote {
@@ -178,6 +191,12 @@ func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
 		}
 		if len(doc.BillingReferences) == 0 {
 			add("BR-CIUS-PT-25", "billingReferences", "credit notes must reference at least one preceding invoice")
+		}
+		if doc.DueDate != "" {
+			add("UBL-CR-01", "dueDate", "UBL 2.1 CreditNote does not allow cbc:DueDate; use paymentMeans[].paymentDueDate or paymentTermsNote")
+		}
+		if doc.ProjectReferenceID != "" {
+			add("UBL-CR-02", "projectReferenceId", "UBL 2.1 CreditNote does not allow cac:ProjectReference")
 		}
 	} else {
 		if !validInvoiceTypes[doc.TypeCode] {
@@ -305,13 +324,25 @@ func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
 		pf := fmt.Sprintf("allowanceCharges[%d]", i)
 		amt, ok := checkAmount(add, "DT-CIUS-PT-088", pf+".amount", ac.Amount, docCur, false, 2, 2)
 		if ac.Reason == "" && ac.ReasonCode == "" {
-			add("BR-33", pf+".reason", "allowance/charge reason or reasonCode is required")
+			rule := "BR-33"
+			if ac.ChargeIndicator {
+				rule = "BR-38"
+			}
+			add(rule, pf+".reason", "allowance/charge reason or reasonCode is required")
 		}
 		if ac.TaxCategory == nil || !validTaxCategories[ac.TaxCategory.ID] {
-			add("BR-32", pf+".taxCategory.id", "valid tax category is required on document allowance/charge")
+			rule := "BR-32"
+			if ac.ChargeIndicator {
+				rule = "BR-37"
+			}
+			add(rule, pf+".taxCategory.id", "valid tax category is required on document allowance/charge")
 		} else {
 			if ac.TaxCategory.TaxSchemeID == "" {
-				add("BR-CIUS-PT-19", pf+".taxCategory.taxSchemeId", "tax scheme ID is required")
+				rule := "BR-CIUS-PT-19"
+				if ac.ChargeIndicator {
+					rule = "BR-CIUS-PT-20"
+				}
+				add(rule, pf+".taxCategory.taxSchemeId", "tax scheme ID is required")
 			}
 			if ac.TaxCategory.Percent == "" && opts.StrictFEAP {
 				rule := "BR-CIUS-PT-70"
@@ -349,7 +380,7 @@ func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
 				seenLineIDs[ln.ID] = i
 			}
 		}
-		qty, qtyOK := checkDecimalField(add, "DT-CIUS-PT-117.1", pf+".quantity", ln.Quantity, true, 0, 6)
+		qty, qtyOK := checkDecimalField(add, "DT-CIUS-PT-117.1", pf+".quantity", ln.Quantity, true, 2, 3)
 		if strings.TrimSpace(ln.UnitCode) == "" {
 			add("BR-23", pf+".unitCode", "unitCode (UN/ECE Rec 20) is required")
 		}
@@ -387,7 +418,7 @@ func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
 			add("BR-CIUS-PT-09", pf+".item.taxCategory.taxSchemeId", "line tax scheme ID is required")
 		}
 		if ln.Item.TaxCategory.Percent != "" {
-			pct, pctOK := checkDecimalField(add, "DT-CIUS-PT-132", pf+".item.taxCategory.percent", ln.Item.TaxCategory.Percent, false, 0, 2)
+			pct, pctOK := checkPercentField(add, "DT-CIUS-PT-132", pf+".item.taxCategory.percent", ln.Item.TaxCategory.Percent)
 			if pctOK {
 				if isExemptCat(ln.Item.TaxCategory.ID) && pct.Sign() != 0 {
 					add("BR-E-05", pf+".item.taxCategory.percent", "exempt tax category must have 0.00 percent")
@@ -398,22 +429,26 @@ func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
 			}
 		}
 		if isExemptCat(ln.Item.TaxCategory.ID) {
-			hasExemptionCode := false
+			hasExemption := false
 			for _, ap := range ln.Item.AdditionalProperties {
-				if strings.TrimSpace(ap.Name) == "#TAXEXEMPTIONREASONCODE@CLASSIFIEDTAXCATEGORY#" && strings.TrimSpace(ap.Value) != "" {
-					hasExemptionCode = true
-					lineExemptCodes[strings.TrimSpace(ap.Value)] = true
+				name := strings.TrimSpace(ap.Name)
+				val := strings.TrimSpace(ap.Value)
+				if name == "#TAXEXEMPTIONREASONCODE@CLASSIFIEDTAXCATEGORY#" && val != "" {
+					hasExemption = true
+					lineExemptCodes[val] = true
+				} else if name == "#TAXEXEMPTIONREASON@CLASSIFIEDTAXCATEGORY#" && val != "" {
+					hasExemption = true
 				}
 			}
-			if !hasExemptionCode {
-				add("BR-CIUS-PT-18", pf+".item.additionalProperties", "exempt line (E/ISE) requires #TAXEXEMPTIONREASONCODE@CLASSIFIEDTAXCATEGORY#")
+			if !hasExemption {
+				add("BR-CIUS-PT-18", pf+".item.additionalProperties", "exempt line (E/ISE) requires #TAXEXEMPTIONREASONCODE@CLASSIFIEDTAXCATEGORY# or #TAXEXEMPTIONREASON@CLASSIFIEDTAXCATEGORY#")
 			}
 		}
 
 		priceAmt, priceOK := checkAmount(add, "DT-CIUS-PT-127", pf+".price.priceAmount", ln.Price.PriceAmount, docCur, false, 2, 8)
 		var baseQty *big.Rat
 		if ln.Price.BaseQuantity != "" {
-			bq, ok := checkDecimalField(add, "DT-CIUS-PT-130", pf+".price.baseQuantity", ln.Price.BaseQuantity, false, 0, 3)
+			bq, ok := checkDecimalField(add, "DT-CIUS-PT-130.1", pf+".price.baseQuantity", ln.Price.BaseQuantity, false, 2, 3)
 			if ok {
 				if bq.Sign() <= 0 {
 					add("DT-CIUS-PT-177", pf+".price.baseQuantity", "baseQuantity must be > 0")
@@ -468,7 +503,7 @@ func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
 			if sub.TaxCategory.Percent == "" {
 				add("BR-48", spf+".taxCategory.percent", "tax category percent is required")
 			} else {
-				pct, pctOK := checkDecimalField(add, "DT-CIUS-PT-106", spf+".taxCategory.percent", sub.TaxCategory.Percent, false, 0, 2)
+				pct, pctOK := checkPercentField(add, "DT-CIUS-PT-106", spf+".taxCategory.percent", sub.TaxCategory.Percent)
 				if pctOK && taxableOK && subTaxOK {
 					expectedTax := new(big.Rat).Mul(taxable, pct)
 					expectedTax.Quo(expectedTax, hundred)
@@ -584,11 +619,22 @@ func CheckWithOptions(doc *Document, opts CheckOptions) Problems {
 		}
 	}
 
-	return ps
+	return ps, total
 }
 
 func checkParty(add func(string, string, string), prefix string, p *Party, opts CheckOptions, supplier bool) {
-	checkText(add, "BR-06", prefix+".registrationName", p.RegistrationName, 1, 200)
+	nameRule := "BR-07"
+	streetRule, cityRule, postalRule, countryRule := "BR-CIUS-PT-21", "BR-CIUS-PT-22", "BR-CIUS-PT-23", "BR-11"
+	contactRule, endpointRule := "BR-CIUS-PT-40", "BR-63"
+	if supplier {
+		nameRule = "BR-06"
+		streetRule, cityRule, postalRule, countryRule = "BR-CIUS-PT-05", "BR-CIUS-PT-06", "BR-CIUS-PT-07", "BR-09"
+		contactRule, endpointRule = "BR-CIUS-PT-36", "BR-62"
+	}
+	checkText(add, nameRule, prefix+".registrationName", p.RegistrationName, 1, 200)
+	if p.EndpointID != "" && strings.TrimSpace(p.EndpointSchemeID) == "" {
+		add(endpointRule, prefix+".endpointSchemeId", "electronic address (EndpointID) requires a schemeID")
+	}
 	if strings.TrimSpace(p.VATID) == "" {
 		rule := "BR-CIUS-PT-03"
 		if supplier {
@@ -609,15 +655,15 @@ func checkParty(add func(string, string, string), prefix string, p *Party, opts 
 		}
 		add(rule, prefix+".taxSchemeId", `must be "VAT"`)
 	}
-	checkText(add, "BR-CIUS-PT-05", prefix+".postalAddress.streetName", p.PostalAddress.StreetName, 1, 200)
-	checkText(add, "BR-CIUS-PT-06", prefix+".postalAddress.cityName", p.PostalAddress.CityName, 1, 200)
-	checkText(add, "BR-CIUS-PT-07", prefix+".postalAddress.postalZone", p.PostalAddress.PostalZone, 1, 200)
+	checkText(add, streetRule, prefix+".postalAddress.streetName", p.PostalAddress.StreetName, 1, 200)
+	checkText(add, cityRule, prefix+".postalAddress.cityName", p.PostalAddress.CityName, 1, 200)
+	checkText(add, postalRule, prefix+".postalAddress.postalZone", p.PostalAddress.PostalZone, 1, 200)
 	if !isISO3166(p.PostalAddress.CountryCode) {
-		add("DT-CIUS-PT-141", prefix+".postalAddress.countryCode", "must be a 2-letter ISO 3166-1 country code (e.g. PT)")
+		add(countryRule, prefix+".postalAddress.countryCode", "must be a 2-letter ISO 3166-1 country code (e.g. PT)")
 	}
 	if p.Contact != nil {
 		if p.Contact.Name == "" && p.Contact.Telephone == "" && p.Contact.ElectronicMail == "" {
-			add("BR-CIUS-PT-36", prefix+".contact", "contact must have at least name, telephone, or electronicMail")
+			add(contactRule, prefix+".contact", "contact must have at least name, telephone, or electronicMail")
 		}
 		if opts.StrictFEAP && p.Contact.ElectronicMail != "" && !ValidateEmail(p.Contact.ElectronicMail) {
 			add("BR-CIUS-PT-68", prefix+".contact.electronicMail", "invalid contact email address")
@@ -669,6 +715,23 @@ func checkAmount(add func(string, string, string), rule, field string, a Amount,
 		add(rule+".2", field+".currencyId", fmt.Sprintf("currencyID %q must match document/tax currency %q", a.CurrencyID, wantCur))
 	}
 	return checkDecimalField(add, rule+".1", field, a.Value, allowNeg, minFrac, maxFrac)
+}
+
+func checkPercentField(add func(string, string, string), rule, field, s string) (*big.Rat, bool) {
+	r, ok := checkDecimalField(add, rule+".1", field, s, false, 2, 2)
+	if !ok {
+		return nil, false
+	}
+	dot := strings.IndexByte(s, '.')
+	if dot <= 0 || dot > 3 {
+		add(rule+".1", field, "percent must have 1 to 3 integer digits and exactly 2 decimal places (e.g. 23.00)")
+		return nil, false
+	}
+	if r.Sign() < 0 || r.Cmp(hundred) > 0 {
+		add(rule+".2", field, "percent must be between 0.00 and 100.00")
+		return nil, false
+	}
+	return r, true
 }
 
 func checkDecimalField(add func(string, string, string), rule, field, s string, allowNeg bool, minFrac, maxFrac int) (*big.Rat, bool) {
@@ -751,8 +814,11 @@ func checkText(add func(string, string, string), rule, field, s string, minLen, 
 		return
 	}
 	for _, r := range s {
-		if r == 0 || (r < 0x20 && r != '\t' && r != '\n' && r != '\r') {
-			add(rule, field, "contains forbidden XML control characters")
+		if !(r == 0x09 || r == 0x0A || r == 0x0D ||
+			(r >= 0x20 && r <= 0xD7FF) ||
+			(r >= 0xE000 && r <= 0xFFFD) ||
+			(r >= 0x10000 && r <= 0x10FFFF)) {
+			add(rule, field, "contains forbidden XML 1.0 characters")
 			return
 		}
 	}
