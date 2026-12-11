@@ -63,6 +63,14 @@ func sampleInvoice() *ciuspt.Document {
 				CountryCode: "PT",
 			},
 		},
+		Delivery: &ciuspt.Delivery{
+			Address: &ciuspt.PostalAddress{
+				StreetName:  "Praça do Município, 1",
+				CityName:    "Porto",
+				PostalZone:  "4000-001",
+				CountryCode: "PT",
+			},
+		},
 		PaymentMeans: []ciuspt.PaymentMeans{
 			{
 				Code: "30",
@@ -439,13 +447,13 @@ func TestCreditNoteAndAdversarialRegressions(t *testing.T) {
 	cnBad.DueDate = "2026-07-15"
 	cnBad.ProjectReferenceID = "P1"
 	cnBadProbs := ciuspt.Check(cnBad)
-	for _, want := range []string{"UBL-CR-01", "UBL-CR-02"} {
+	for _, want := range []string{"CIUSPT-XSD-CN-DUEDATE", "CIUSPT-XSD-CN-PROJECTREF"} {
 		if !hasRule(cnBadProbs, want) {
 			t.Fatalf("expected %s on invalid CreditNote, got %v", want, cnBadProbs)
 		}
 	}
 
-	// SF1: XSD-invalid XML mutations must be rejected by Read().
+	// SF1: XSD-invalid XML mutations (root AND nested) must be rejected by Read().
 	var invBuf bytes.Buffer
 	if err := ciuspt.Write(&invBuf, sampleInvoice()); err != nil {
 		t.Fatal(err)
@@ -458,6 +466,34 @@ func TestCreditNoteAndAdversarialRegressions(t *testing.T) {
 	if _, err := ciuspt.Read(strings.NewReader(strings.Replace(baseXML, "<cbc:ID>FT 2026/001</cbc:ID>", "<cbc:ID>FT 2026/001</cbc:ID><cbc:ID>DUP</cbc:ID>", 1))); err == nil {
 		t.Fatal("expected duplicate cbc:ID to be rejected")
 	}
+	// Nested duplicate, unknown, and missing required element mutations.
+	if _, err := ciuspt.Read(strings.NewReader(strings.Replace(baseXML, "<cbc:StreetName>Rua do Comércio, 10</cbc:StreetName>", "<cbc:StreetName>Rua do Comércio, 10</cbc:StreetName><cbc:StreetName>Dup</cbc:StreetName>", 1))); err == nil {
+		t.Fatal("expected nested duplicate cbc:StreetName to be rejected")
+	}
+	if _, err := ciuspt.Read(strings.NewReader(strings.Replace(baseXML, "</cac:PostalAddress>", "<cbc:Bogus>x</cbc:Bogus></cac:PostalAddress>", 1))); err == nil {
+		t.Fatal("expected nested unknown element inside PostalAddress to be rejected")
+	}
+	if _, err := ciuspt.Read(strings.NewReader(strings.Replace(baseXML, "<cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>", "", 1))); err == nil {
+		// Try pretty-printed form if compact didn't match.
+		if idx := strings.Index(baseXML, "<cac:TaxScheme>"); idx > 0 {
+			end := strings.Index(baseXML[idx:], "</cac:TaxScheme>") + len("</cac:TaxScheme>")
+			withoutScheme := baseXML[:idx] + baseXML[idx+end:]
+			if _, err2 := ciuspt.Read(strings.NewReader(withoutScheme)); err2 == nil {
+				t.Fatal("expected nested missing required cac:TaxScheme to be rejected")
+			}
+		}
+	}
+	// Attribute flood protection.
+	var attrFlood strings.Builder
+	attrFlood.WriteString(`<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"><cbc:Note`)
+	for i := 0; i < 100; i++ {
+		attrFlood.WriteString(` a` + string(rune('a'+i%26)) + string(rune('0'+i/26)) + `=""`)
+	}
+	attrFlood.WriteString(`/></Invoice>`)
+	if _, err := ciuspt.Read(strings.NewReader(attrFlood.String())); err == nil {
+		t.Fatal("expected attribute flood to be rejected")
+	}
+
 	reordered := strings.Replace(baseXML, "<cbc:ID>FT 2026/001</cbc:ID><cbc:IssueDate>2026-06-15</cbc:IssueDate>", "<cbc:IssueDate>2026-06-15</cbc:IssueDate><cbc:ID>FT 2026/001</cbc:ID>", 1)
 	if reordered == baseXML {
 		// Pretty-printed with newline/indent
@@ -481,20 +517,61 @@ func TestCreditNoteAndAdversarialRegressions(t *testing.T) {
 		t.Fatalf("expected >=4 strict format problems, got %v", probs)
 	}
 
-	// Rule ID accuracy: BR-07, BR-CIUS-PT-21/22/23, BR-CIUS-PT-40, BR-62, BR-63.
+	// Rule ID accuracy: BR-07, BR-CIUS-PT-21/22/23 on Deliver-to BG-15, BR-CIUS-PT-66 when Delivery missing,
+	// and Buyer street/city/postalZone optional (not flagged as BR-CIUS-PT-21..23).
+	buyerOptional := sampleInvoice()
+	buyerOptional.Customer.PostalAddress.StreetName = ""
+	buyerOptional.Customer.PostalAddress.CityName = ""
+	buyerOptional.Customer.PostalAddress.PostalZone = ""
+	if p := ciuspt.Check(buyerOptional); len(p) > 0 {
+		t.Fatalf("Buyer without optional street/city/postalZone should pass Check, got %v", p)
+	}
+
+	noDeliv := sampleInvoice()
+	noDeliv.Delivery = nil
+	if p := ciuspt.Check(noDeliv); !hasRule(p, "BR-CIUS-PT-66") {
+		t.Fatalf("missing Delivery expected BR-CIUS-PT-66, got %v", p)
+	}
+
 	badParty := sampleInvoice()
 	badParty.Supplier.EndpointSchemeID = ""
 	badParty.Customer.RegistrationName = ""
 	badParty.Customer.EndpointSchemeID = ""
-	badParty.Customer.PostalAddress.StreetName = ""
-	badParty.Customer.PostalAddress.CityName = ""
-	badParty.Customer.PostalAddress.PostalZone = ""
 	badParty.Customer.Contact = &ciuspt.Contact{}
+	badParty.Delivery.Address.StreetName = ""
+	badParty.Delivery.Address.CityName = ""
+	badParty.Delivery.Address.PostalZone = ""
 	partyProbs := ciuspt.Check(badParty)
 	for _, want := range []string{"BR-62", "BR-07", "BR-63", "BR-CIUS-PT-21", "BR-CIUS-PT-22", "BR-CIUS-PT-23", "BR-CIUS-PT-40"} {
 		if !hasRule(partyProbs, want) {
 			t.Fatalf("expected rule %s, got %v", want, partyProbs)
 		}
+	}
+
+	// SF5 + R2-SF2: SendDocument must reject unexpected HTTP 200 JSON (null Data, unexpected shape, string IsValid).
+	for _, badBody := range []string{
+		`{"IsValid":true,"Data":null,"Errors":[]}`,
+		`{"unexpected":"shape"}`,
+		`{"IsValid":"false","Data":"5879EE64-01C3-4E16-BF48-427CD8950492"}`,
+		`""`,
+	} {
+		oddSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/Account/token" {
+				_, _ = w.Write([]byte(`{"IsValid":true,"Data":"tok-odd"}`))
+				return
+			}
+			_, _ = w.Write([]byte(badBody))
+		}))
+		oc, err := ciuspt.NewClient(ciuspt.ClientConfig{Environment: ciuspt.EnvPreProd, BaseURL: oddSrv.URL, Username: "u", Password: "p"})
+		if err != nil {
+			oddSrv.Close()
+			t.Fatal(err)
+		}
+		if _, err := oc.SendDocument(context.Background(), ciuspt.KindInvoice, []byte("<Invoice/>"), true); err == nil {
+			oddSrv.Close()
+			t.Fatalf("SendDocument accepted unexpected 200 JSON %s as RequestId", badBody)
+		}
+		oddSrv.Close()
 	}
 
 	// SF5: HTTP 200 with IsValid:false must fail instead of returning empty/nil.

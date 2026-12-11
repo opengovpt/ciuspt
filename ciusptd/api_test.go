@@ -59,6 +59,14 @@ func buildSampleCIUSXML(t *testing.T) string {
 				CountryCode: "PT",
 			},
 		},
+		Delivery: &ciuspt.Delivery{
+			Address: &ciuspt.PostalAddress{
+				StreetName:  "Praça Central 1",
+				CityName:    "Porto",
+				PostalZone:  "4000-001",
+				CountryCode: "PT",
+			},
+		},
 		TaxTotals: []ciuspt.TaxTotal{
 			{
 				TaxAmount: ciuspt.Amount{Value: "23.00", CurrencyID: "EUR"},

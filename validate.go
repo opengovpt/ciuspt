@@ -193,10 +193,10 @@ func CheckLimit(doc *Document, opts CheckOptions, maxProblems int) (Problems, in
 			add("BR-CIUS-PT-25", "billingReferences", "credit notes must reference at least one preceding invoice")
 		}
 		if doc.DueDate != "" {
-			add("UBL-CR-01", "dueDate", "UBL 2.1 CreditNote does not allow cbc:DueDate; use paymentMeans[].paymentDueDate or paymentTermsNote")
+			add("CIUSPT-XSD-CN-DUEDATE", "dueDate", "UBL 2.1 CreditNote does not allow cbc:DueDate; use paymentMeans[].paymentDueDate or paymentTermsNote")
 		}
 		if doc.ProjectReferenceID != "" {
-			add("UBL-CR-02", "projectReferenceId", "UBL 2.1 CreditNote does not allow cac:ProjectReference")
+			add("CIUSPT-XSD-CN-PROJECTREF", "projectReferenceId", "UBL 2.1 CreditNote does not allow cac:ProjectReference")
 		}
 	} else {
 		if !validInvoiceTypes[doc.TypeCode] {
@@ -282,9 +282,25 @@ func CheckLimit(doc *Document, opts CheckOptions, maxProblems int) (Problems, in
 		}
 	}
 
-	// Supplier & Customer parties.
+	// Supplier & Customer parties, plus Deliver-to address (BG-15: BR-CIUS-PT-66, BR-CIUS-PT-21..23, BR-57).
 	checkParty(add, "supplier", &doc.Supplier, opts, true)
 	checkParty(add, "customer", &doc.Customer, opts, false)
+	if doc.Delivery == nil || doc.Delivery.Address == nil {
+		add("BR-CIUS-PT-66", "delivery.address", "at least one Deliver-to address (BG-15) is required in CIUS-PT 2.1.1")
+	} else {
+		if doc.Delivery.ActualDeliveryDate != "" {
+			if err := checkDate(doc.Delivery.ActualDeliveryDate); err != nil {
+				add("DT-CIUS-PT-069", "delivery.actualDeliveryDate", err.Error())
+			}
+		}
+		addr := doc.Delivery.Address
+		checkText(add, "BR-CIUS-PT-21", "delivery.address.streetName", addr.StreetName, 1, 200)
+		checkText(add, "BR-CIUS-PT-22", "delivery.address.cityName", addr.CityName, 1, 200)
+		checkText(add, "BR-CIUS-PT-23", "delivery.address.postalZone", addr.PostalZone, 1, 200)
+		if !isISO3166(addr.CountryCode) {
+			add("BR-57", "delivery.address.countryCode", "must be a 2-letter ISO 3166-1 country code (e.g. PT)")
+		}
+	}
 
 	// PaymentMeans checks (BR-49, BR-61, BR-CIUS-PT-72).
 	hasPaymentDue := doc.DueDate != "" || doc.PaymentTermsNote != ""
@@ -623,12 +639,10 @@ func CheckLimit(doc *Document, opts CheckOptions, maxProblems int) (Problems, in
 }
 
 func checkParty(add func(string, string, string), prefix string, p *Party, opts CheckOptions, supplier bool) {
-	nameRule := "BR-07"
-	streetRule, cityRule, postalRule, countryRule := "BR-CIUS-PT-21", "BR-CIUS-PT-22", "BR-CIUS-PT-23", "BR-11"
+	nameRule, countryRule := "BR-07", "BR-11"
 	contactRule, endpointRule := "BR-CIUS-PT-40", "BR-63"
 	if supplier {
-		nameRule = "BR-06"
-		streetRule, cityRule, postalRule, countryRule = "BR-CIUS-PT-05", "BR-CIUS-PT-06", "BR-CIUS-PT-07", "BR-09"
+		nameRule, countryRule = "BR-06", "BR-09"
 		contactRule, endpointRule = "BR-CIUS-PT-36", "BR-62"
 	}
 	checkText(add, nameRule, prefix+".registrationName", p.RegistrationName, 1, 200)
@@ -655,9 +669,22 @@ func checkParty(add func(string, string, string), prefix string, p *Party, opts 
 		}
 		add(rule, prefix+".taxSchemeId", `must be "VAT"`)
 	}
-	checkText(add, streetRule, prefix+".postalAddress.streetName", p.PostalAddress.StreetName, 1, 200)
-	checkText(add, cityRule, prefix+".postalAddress.cityName", p.PostalAddress.CityName, 1, 200)
-	checkText(add, postalRule, prefix+".postalAddress.postalZone", p.PostalAddress.PostalZone, 1, 200)
+	if supplier {
+		checkText(add, "BR-CIUS-PT-05", prefix+".postalAddress.streetName", p.PostalAddress.StreetName, 1, 200)
+		checkText(add, "BR-CIUS-PT-06", prefix+".postalAddress.cityName", p.PostalAddress.CityName, 1, 200)
+		checkText(add, "BR-CIUS-PT-07", prefix+".postalAddress.postalZone", p.PostalAddress.PostalZone, 1, 200)
+	} else {
+		// Buyer street, city, and postal code are optional in CIUS-PT 2.1.1; when present, check format/length.
+		if p.PostalAddress.StreetName != "" {
+			checkText(add, "DT-CIUS-PT-048", prefix+".postalAddress.streetName", p.PostalAddress.StreetName, 1, 200)
+		}
+		if p.PostalAddress.CityName != "" {
+			checkText(add, "DT-CIUS-PT-051", prefix+".postalAddress.cityName", p.PostalAddress.CityName, 1, 200)
+		}
+		if p.PostalAddress.PostalZone != "" {
+			checkText(add, "DT-CIUS-PT-052", prefix+".postalAddress.postalZone", p.PostalAddress.PostalZone, 1, 200)
+		}
+	}
 	if !isISO3166(p.PostalAddress.CountryCode) {
 		add(countryRule, prefix+".postalAddress.countryCode", "must be a 2-letter ISO 3166-1 country code (e.g. PT)")
 	}

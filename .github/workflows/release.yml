@@ -19,7 +19,7 @@ jobs:
           go-version: '1.26.x'
           cache: false
       - name: Verify no local replace directive remains in ciusptd/go.mod
-        run: '! grep -Eq "^replace[[:space:]]" ciusptd/go.mod'
+        run: test -z "$(go mod edit -json ciusptd/go.mod | grep '"Replace"')"
       - name: Test root library
         run: test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
       - name: Test ciusptd

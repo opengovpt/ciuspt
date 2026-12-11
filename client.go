@@ -197,27 +197,34 @@ func (c *Client) SendDocument(ctx context.Context, kind Kind, xmlBytes []byte, d
 	if err != nil {
 		return SendResponse{}, err
 	}
-	reqID := strings.TrimSpace(string(raw))
-	// Handle either plain GUID text or JSON-quoted string / {"IsValid":true,"Data":"..."} envelope.
-	if strings.HasPrefix(reqID, "{") {
+	trimmed := strings.TrimSpace(string(raw))
+	var reqID string
+	// Handle plain GUID text, JSON-quoted GUID string, or {"IsValid":true,"Data":"<guid>"} envelope.
+	switch {
+	case strings.HasPrefix(trimmed, "{"):
 		var env struct {
 			IsValid *bool    `json:"IsValid"`
 			Data    string   `json:"Data"`
 			Errors  []string `json:"Errors"`
 		}
-		if err := json.Unmarshal(raw, &env); err == nil {
-			if env.IsValid != nil && !*env.IsValid {
-				return SendResponse{}, feapEnvelopeErr("ProcessDocument", env.Errors)
-			}
-			if env.Data != "" {
-				reqID = strings.TrimSpace(env.Data)
-			}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return SendResponse{}, errors.New("ciuspt: unexpected JSON response from FE-AP ProcessDocument")
 		}
-	} else {
-		reqID = strings.Trim(reqID, `"`)
+		if env.IsValid != nil && !*env.IsValid {
+			return SendResponse{}, feapEnvelopeErr("ProcessDocument", env.Errors)
+		}
+		reqID = strings.TrimSpace(env.Data)
+	case strings.HasPrefix(trimmed, `"`):
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return SendResponse{}, errors.New("ciuspt: unexpected quoted response from FE-AP ProcessDocument")
+		}
+		reqID = strings.TrimSpace(s)
+	default:
+		reqID = trimmed
 	}
-	if reqID == "" {
-		return SendResponse{}, errors.New("ciuspt: FE-AP ProcessDocument returned empty RequestId")
+	if !isSafePathSegment(reqID) {
+		return SendResponse{}, errors.New("ciuspt: FE-AP ProcessDocument did not return a valid RequestId")
 	}
 	return SendResponse{
 		RequestID:   reqID,

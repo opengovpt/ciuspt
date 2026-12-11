@@ -11,136 +11,6 @@ import (
 	"unicode/utf8"
 )
 
-type ublElemSpec struct {
-	space      string
-	local      string
-	repeatable bool
-}
-
-var invoiceRootOrder = []ublElemSpec{
-	{NSExt, "UBLExtensions", false},
-	{NSCBC, "UBLVersionID", false},
-	{NSCBC, "CustomizationID", false},
-	{NSCBC, "ProfileID", false},
-	{NSCBC, "ProfileExecutionID", false},
-	{NSCBC, "ID", false},
-	{NSCBC, "CopyIndicator", false},
-	{NSCBC, "UUID", false},
-	{NSCBC, "IssueDate", false},
-	{NSCBC, "IssueTime", false},
-	{NSCBC, "DueDate", false},
-	{NSCBC, "InvoiceTypeCode", false},
-	{NSCBC, "Note", true},
-	{NSCBC, "TaxPointDate", false},
-	{NSCBC, "DocumentCurrencyCode", false},
-	{NSCBC, "TaxCurrencyCode", false},
-	{NSCBC, "PricingCurrencyCode", false},
-	{NSCBC, "PaymentCurrencyCode", false},
-	{NSCBC, "PaymentAlternativeCurrencyCode", false},
-	{NSCBC, "AccountingCostCode", false},
-	{NSCBC, "AccountingCost", false},
-	{NSCBC, "LineCountNumeric", false},
-	{NSCBC, "BuyerReference", false},
-	{NSCAC, "InvoicePeriod", true},
-	{NSCAC, "OrderReference", false},
-	{NSCAC, "BillingReference", true},
-	{NSCAC, "DespatchDocumentReference", true},
-	{NSCAC, "ReceiptDocumentReference", true},
-	{NSCAC, "StatementDocumentReference", true},
-	{NSCAC, "OriginatorDocumentReference", true},
-	{NSCAC, "ContractDocumentReference", true},
-	{NSCAC, "AdditionalDocumentReference", true},
-	{NSCAC, "ProjectReference", true},
-	{NSCAC, "Signature", true},
-	{NSCAC, "AccountingSupplierParty", false},
-	{NSCAC, "AccountingCustomerParty", false},
-	{NSCAC, "PayeeParty", false},
-	{NSCAC, "BuyerCustomerParty", false},
-	{NSCAC, "SellerSupplierParty", false},
-	{NSCAC, "TaxRepresentativeParty", false},
-	{NSCAC, "Delivery", true},
-	{NSCAC, "DeliveryTerms", false},
-	{NSCAC, "PaymentMeans", true},
-	{NSCAC, "PaymentTerms", true},
-	{NSCAC, "PrepaidPayment", true},
-	{NSCAC, "AllowanceCharge", true},
-	{NSCAC, "TaxExchangeRate", false},
-	{NSCAC, "PricingExchangeRate", false},
-	{NSCAC, "PaymentExchangeRate", false},
-	{NSCAC, "PaymentAlternativeExchangeRate", false},
-	{NSCAC, "TaxTotal", true},
-	{NSCAC, "WithholdingTaxTotal", true},
-	{NSCAC, "LegalMonetaryTotal", false},
-	{NSCAC, "InvoiceLine", true},
-}
-
-var creditNoteRootOrder = []ublElemSpec{
-	{NSExt, "UBLExtensions", false},
-	{NSCBC, "UBLVersionID", false},
-	{NSCBC, "CustomizationID", false},
-	{NSCBC, "ProfileID", false},
-	{NSCBC, "ProfileExecutionID", false},
-	{NSCBC, "ID", false},
-	{NSCBC, "CopyIndicator", false},
-	{NSCBC, "UUID", false},
-	{NSCBC, "IssueDate", false},
-	{NSCBC, "IssueTime", false},
-	{NSCBC, "TaxPointDate", false},
-	{NSCBC, "CreditNoteTypeCode", false},
-	{NSCBC, "Note", true},
-	{NSCBC, "DocumentCurrencyCode", false},
-	{NSCBC, "TaxCurrencyCode", false},
-	{NSCBC, "PricingCurrencyCode", false},
-	{NSCBC, "PaymentCurrencyCode", false},
-	{NSCBC, "PaymentAlternativeCurrencyCode", false},
-	{NSCBC, "AccountingCostCode", false},
-	{NSCBC, "AccountingCost", false},
-	{NSCBC, "LineCountNumeric", false},
-	{NSCBC, "BuyerReference", false},
-	{NSCAC, "InvoicePeriod", true},
-	{NSCAC, "DiscrepancyResponse", true},
-	{NSCAC, "OrderReference", false},
-	{NSCAC, "BillingReference", true},
-	{NSCAC, "DespatchDocumentReference", true},
-	{NSCAC, "ReceiptDocumentReference", true},
-	{NSCAC, "ContractDocumentReference", true},
-	{NSCAC, "AdditionalDocumentReference", true},
-	{NSCAC, "StatementDocumentReference", true},
-	{NSCAC, "OriginatorDocumentReference", true},
-	{NSCAC, "Signature", true},
-	{NSCAC, "AccountingSupplierParty", false},
-	{NSCAC, "AccountingCustomerParty", false},
-	{NSCAC, "PayeeParty", false},
-	{NSCAC, "BuyerCustomerParty", false},
-	{NSCAC, "SellerSupplierParty", false},
-	{NSCAC, "TaxRepresentativeParty", false},
-	{NSCAC, "Delivery", true},
-	{NSCAC, "DeliveryTerms", true},
-	{NSCAC, "PaymentMeans", true},
-	{NSCAC, "PaymentTerms", true},
-	{NSCAC, "TaxExchangeRate", false},
-	{NSCAC, "PricingExchangeRate", false},
-	{NSCAC, "PaymentExchangeRate", false},
-	{NSCAC, "PaymentAlternativeExchangeRate", false},
-	{NSCAC, "AllowanceCharge", true},
-	{NSCAC, "TaxTotal", true},
-	{NSCAC, "LegalMonetaryTotal", false},
-	{NSCAC, "CreditNoteLine", true},
-}
-
-func lookupRootOrder(kind Kind, name xml.Name) (int, bool, bool) {
-	specs := invoiceRootOrder
-	if kind == KindCreditNote {
-		specs = creditNoteRootOrder
-	}
-	for i, sp := range specs {
-		if sp.local == name.Local && sp.space == name.Space {
-			return i, sp.repeatable, true
-		}
-	}
-	return -1, false, false
-}
-
 // Read parses a CIUS-PT 2.1.1 UBL 2.1 Invoice or CreditNote XML document up to DefaultMaxBytes.
 func Read(r io.Reader) (*Document, error) {
 	return ReadMax(r, DefaultMaxBytes)
@@ -164,6 +34,9 @@ func ReadMax(r io.Reader, maxBytes int64) (*Document, error) {
 	}
 	utf8Bytes, err := decodeXMLCharset(raw)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkXMLTagLengths(utf8Bytes, maxTagBytes); err != nil {
 		return nil, err
 	}
 
@@ -206,8 +79,12 @@ parsedRoot:
 		return nil, fmt.Errorf("%w: root element must be UBL 2.1 Invoice or CreditNote", ErrMalformedXML)
 	}
 
+	rootType := "InvoiceType"
+	if doc.Kind == KindCreditNote {
+		rootType = "CreditNoteType"
+	}
 	nodeCount := 0
-	tree, err := readRootNode(dec, root, doc.Kind, &nodeCount)
+	tree, err := readSchemaNode(dec, root, rootType, 0, &nodeCount)
 	if err != nil {
 		return nil, err
 	}
@@ -292,60 +169,69 @@ func (n *xmlNode) amount(local string) (Amount, bool) {
 }
 
 const (
-	maxXMLDepth = 32
-	maxXMLNodes = 100000
+	maxXMLDepth     = 32
+	maxXMLNodes     = 100000
+	maxAttrsPerElem = 64
+	maxTagBytes     = 64 << 10
 )
 
-func readRootNode(dec *xml.Decoder, start xml.StartElement, kind Kind, count *int) (*xmlNode, error) {
-	*count++
-	node := &xmlNode{name: start.Name}
-	lastOrder := -1
-	seen := make(map[int]bool)
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return nil, fmt.Errorf("%w: unexpected EOF inside <%s>", ErrMalformedXML, start.Name.Local)
-		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			return node, nil
-		case xml.CharData:
-			if len(bytes.Trim(t, " \t\r\n")) > 0 {
-				return nil, fmt.Errorf("%w: unexpected character data inside <%s>", ErrMalformedXML, start.Name.Local)
-			}
-		case xml.Comment:
+// checkXMLTagLengths rejects oversized XML start tags (such as million-attribute floods)
+// in O(n) zero-allocation linear scan before encoding/xml allocates attribute slices.
+func checkXMLTagLengths(b []byte, limit int) error {
+	n := len(b)
+	for i := 0; i < n; i++ {
+		if b[i] != '<' {
 			continue
-		case xml.Directive, xml.ProcInst:
-			return nil, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside document", ErrMalformedXML)
-		case xml.StartElement:
-			idx, repeatable, ok := lookupRootOrder(kind, t.Name)
-			if !ok {
-				return nil, fmt.Errorf("%w: unexpected UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+		}
+		if i+4 <= n && bytes.Equal(b[i:i+4], []byte("<!--")) {
+			end := bytes.Index(b[i+4:], []byte("-->"))
+			if end < 0 {
+				return fmt.Errorf("%w: unterminated XML comment", ErrMalformedXML)
 			}
-			if idx < lastOrder {
-				return nil, fmt.Errorf("%w: out-of-order UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			i += 4 + end + 2
+			continue
+		}
+		if i+9 <= n && bytes.Equal(b[i:i+9], []byte("<![CDATA[")) {
+			end := bytes.Index(b[i+9:], []byte("]]>"))
+			if end < 0 {
+				return fmt.Errorf("%w: unterminated CDATA section", ErrMalformedXML)
 			}
-			if !repeatable && seen[idx] {
-				return nil, fmt.Errorf("%w: duplicate UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			i += 9 + end + 2
+			continue
+		}
+		start := i
+		var quote byte
+		i++
+		for i < n {
+			c := b[i]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
 			}
-			seen[idx] = true
-			lastOrder = idx
-			child, err := readNode(dec, t, 1, count)
-			if err != nil {
-				return nil, err
+			if i-start > limit {
+				return fmt.Errorf("%w: XML tag exceeds maximum length", ErrMalformedXML)
 			}
-			node.children = append(node.children, child)
+			i++
 		}
 	}
+	return nil
 }
 
-func readNode(dec *xml.Decoder, start xml.StartElement, depth int, count *int) (*xmlNode, error) {
+func readSchemaNode(dec *xml.Decoder, start xml.StartElement, typeName string, depth int, count *int) (*xmlNode, error) {
 	if depth > maxXMLDepth {
 		return nil, fmt.Errorf("%w: XML nesting exceeds maximum depth", ErrMalformedXML)
 	}
-	*count++
+	if len(start.Attr) > maxAttrsPerElem {
+		return nil, fmt.Errorf("%w: element <%s> exceeds maximum attribute count", ErrMalformedXML, start.Name.Local)
+	}
+	*count += 1 + len(start.Attr)
 	if *count > maxXMLNodes {
-		return nil, fmt.Errorf("%w: XML element count exceeds safety limit", ErrMalformedXML)
+		return nil, fmt.Errorf("%w: XML element/attribute count exceeds safety limit", ErrMalformedXML)
 	}
 	node := &xmlNode{name: start.Name}
 	if len(start.Attr) > 0 {
@@ -357,7 +243,66 @@ func readNode(dec *xml.Decoder, start xml.StartElement, depth int, count *int) (
 			node.attrs[a.Name.Local] = a.Value
 		}
 	}
-	var text strings.Builder
+
+	// Extension subtree (ext:UBLExtensions, e.g. XAdES XMLDSig): allow arbitrary well-formed
+	// elements while still enforcing depth, node/attribute caps, and no directives/PIs.
+	if typeName == "ANY" {
+		var text strings.Builder
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("%w: unexpected EOF inside <%s>", ErrMalformedXML, start.Name.Local)
+			}
+			switch t := tok.(type) {
+			case xml.EndElement:
+				node.text = text.String()
+				return node, nil
+			case xml.CharData:
+				text.Write(t)
+			case xml.Comment:
+				continue
+			case xml.Directive, xml.ProcInst:
+				return nil, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside document", ErrMalformedXML)
+			case xml.StartElement:
+				child, err := readSchemaNode(dec, t, "ANY", depth+1, count)
+				if err != nil {
+					return nil, err
+				}
+				node.children = append(node.children, child)
+			}
+		}
+	}
+
+	// Simple cbc:* leaf element: character data only, no nested child elements.
+	if typeName == "" {
+		var text strings.Builder
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("%w: unexpected EOF inside <%s>", ErrMalformedXML, start.Name.Local)
+			}
+			switch t := tok.(type) {
+			case xml.EndElement:
+				node.text = text.String()
+				return node, nil
+			case xml.CharData:
+				text.Write(t)
+			case xml.Comment:
+				continue
+			case xml.Directive, xml.ProcInst:
+				return nil, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside document", ErrMalformedXML)
+			case xml.StartElement:
+				return nil, fmt.Errorf("%w: unexpected child element <%s> inside simple element <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			}
+		}
+	}
+
+	specs := ublTypeSpecs[typeName]
+	lastOrder := -1
+	var seen []bool
+	if len(specs) > 0 {
+		seen = make([]bool, len(specs))
+	}
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -365,16 +310,45 @@ func readNode(dec *xml.Decoder, start xml.StartElement, depth int, count *int) (
 		}
 		switch t := tok.(type) {
 		case xml.EndElement:
-			node.text = text.String()
+			// Enforce XSD minOccurs=1 on nested complex containers (depth >= 1).
+			// Root-level required elements are reported with CIUS-PT rule IDs by Check().
+			if depth >= 1 {
+				for i, sp := range specs {
+					if sp.required && !seen[i] {
+						return nil, fmt.Errorf("%w: missing required UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, sp.local, start.Name.Local)
+					}
+				}
+			}
 			return node, nil
 		case xml.CharData:
-			text.Write(t)
+			if len(bytes.Trim(t, " \t\r\n")) > 0 {
+				return nil, fmt.Errorf("%w: unexpected character data inside <%s>", ErrMalformedXML, start.Name.Local)
+			}
 		case xml.Comment:
 			continue
 		case xml.Directive, xml.ProcInst:
 			return nil, fmt.Errorf("%w: XML directives and processing instructions are forbidden inside document", ErrMalformedXML)
 		case xml.StartElement:
-			child, err := readNode(dec, t, depth+1, count)
+			idx := -1
+			for i, sp := range specs {
+				if sp.local == t.Name.Local && sp.space == t.Name.Space {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return nil, fmt.Errorf("%w: unexpected UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			}
+			sp := specs[idx]
+			if idx < lastOrder {
+				return nil, fmt.Errorf("%w: out-of-order UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			}
+			if !sp.repeatable && seen[idx] {
+				return nil, fmt.Errorf("%w: duplicate UBL 2.1 element <%s> inside <%s>", ErrMalformedXML, t.Name.Local, start.Name.Local)
+			}
+			seen[idx] = true
+			lastOrder = idx
+			child, err := readSchemaNode(dec, t, sp.childType, depth+1, count)
 			if err != nil {
 				return nil, err
 			}

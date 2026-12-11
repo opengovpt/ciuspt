@@ -9,6 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -227,5 +230,81 @@ func TestAppPageHasNoHTMLSinksAndProdFirst(t *testing.T) {
 	}
 	if s.inReentryCooldown() {
 		t.Fatal("expected cooldown to clear after valid credentials")
+	}
+
+	// B2: Stable creation-sequence ordering even within the same second and after finish()!
+	store := newSubmissionStore()
+	var ids []string
+	for i := 0; i < 6; i++ {
+		sub, err := store.add("ProcessDocument(INVOICE)", "preprod", true, "application/xml", []byte("<x/>"), nil, nil)
+		if err != nil {
+			t.Fatalf("add #%d: %v", i, err)
+		}
+		ids = append(ids, sub.ID)
+	}
+	got := store.list()
+	for i := range ids {
+		if got[i].ID != ids[i] {
+			t.Fatalf("batch order drifted at %d: got %s, want %s", i, got[i].ID, ids[i])
+		}
+	}
+	if _, err := store.take(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond) // ensure finish() would advance Expires by >=1s
+	store.finish(ids[0], sendOutcome{sendResult: &ciuspt.SendResponse{RequestID: "req-0"}}, nil)
+	after := store.list()
+	for i := range ids {
+		if after[i].ID != ids[i] {
+			t.Fatalf("card jumped after finish() at %d: got %s (%s), want %s", i, after[i].ID, after[i].Status, ids[i])
+		}
+	}
+
+	// SF9 trailing dot hostname checks.
+	if err := validateFEAPOverrides(ciuspt.EnvPreProd, "https://svc.feap.gov.pt./Doc.WebApi.Services", ""); err == nil {
+		t.Fatal("expected trailing-dot prod host refused under preprod")
+	}
+	if err := validateFEAPOverrides(ciuspt.EnvPreProd, "", "https://svcadmin.feap.gov.pt."); err == nil {
+		t.Fatal("expected trailing-dot svcadmin host refused under preprod")
+	}
+	if err := validateFEAPOverrides(ciuspt.EnvProd, "https://ppr-svc.feap.gov.pt./Doc.WebApi.Services", ""); err == nil {
+		t.Fatal("expected trailing-dot preprod host refused under prod")
+	}
+
+	// SF4: readSecretFile refuses 0644 files on Unix and accepts 0600 files.
+	if runtime.GOOS != "windows" {
+		secDir := t.TempDir()
+		badFile := filepath.Join(secDir, "world.txt")
+		if err := os.WriteFile(badFile, []byte("secret-value\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readSecretFile(badFile); err == nil {
+			t.Fatal("readSecretFile accepted 0644 file")
+		}
+		goodFile := filepath.Join(secDir, "owner.txt")
+		if err := os.WriteFile(goodFile, []byte("secret-value\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := readSecretFile(goodFile); err != nil || v != "secret-value" {
+			t.Fatalf("readSecretFile(0600) = %q, %v", v, err)
+		}
+	}
+
+	// Nit 9: >100 completed submissions do NOT block preparing new submissions.
+	store2 := newSubmissionStore()
+	for i := 0; i < maxStoredSubs+15; i++ {
+		sub, err := store2.add("ProcessDocument(INVOICE)", "preprod", true, "application/xml", []byte("<x/>"), nil, nil)
+		if err != nil {
+			t.Fatalf("add #%d after completed sends failed: %v", i, err)
+		}
+		_, _ = store2.take(sub.ID)
+		store2.finish(sub.ID, sendOutcome{sendResult: &ciuspt.SendResponse{RequestID: "r"}}, nil)
+	}
+
+	// Confirm dialog includes document identity fields in app.js.
+	for _, want := range []string{"sub.summary.id", "sub.summary.customerName", "sub.summary.payableAmount", "payloadReqSeq"} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
 	}
 }

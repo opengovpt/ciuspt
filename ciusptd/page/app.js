@@ -15,6 +15,7 @@ let approverToken = '';
 let lastState = null;
 let lastFile = null;
 let ended = false;
+let payloadReqSeq = 0;
 
 function quoted(path) {
   if (/^[\w/.:-]+$/.test(path) || /^([A-Za-z]:\\|\\\\)[\w\\/.:-]+$/.test(path)) return path;
@@ -207,6 +208,7 @@ function renderSubmissions(subs) {
       const inspectBtn = el('button', 'Ver XML/Payload', 'quiet');
       inspectBtn.type = 'button';
       inspectBtn.addEventListener('click', async () => {
+        const reqSeq = ++payloadReqSeq;
         const dlg = $('payload-dialog');
         $('payload-title').textContent = sub.operation + ' · ' + sub.id;
         $('payload-sha').textContent = 'SHA-256: ' + sub.sha256;
@@ -214,8 +216,11 @@ function renderSubmissions(subs) {
         if (!dlg.open) dlg.showModal();
         try {
           const r = await approverFetch('GET', sub.payloadUrl);
-          $('payload-body').textContent = r.ok ? await r.text() : 'Erro ao carregar payload (' + r.status + ')';
+          const text = r.ok ? await r.text() : 'Erro ao carregar payload (' + r.status + ')';
+          if (reqSeq !== payloadReqSeq) return;
+          $('payload-body').textContent = text;
         } catch (e) {
+          if (reqSeq !== payloadReqSeq) return;
           $('payload-body').textContent = 'O ciusptd não respondeu.';
         }
       });
@@ -223,9 +228,13 @@ function renderSubmissions(subs) {
       const confirmBtn = el('button', sub.environment === 'prod' ? 'Confirmar envio em PRODUÇÃO' : 'Confirmar envio para FE-AP', sub.environment === 'prod' ? 'danger' : '');
       confirmBtn.type = 'button';
       confirmBtn.addEventListener('click', async () => {
+        const docDesc = sub.summary
+          ? (sub.summary.id || 'sem ID') + ' · ' + (sub.summary.customerName || '—') + ' (' + (sub.summary.customerVat || '—') + ') · ' + (sub.summary.payableAmount || '0.00') + ' ' + (sub.summary.currency || 'EUR')
+          : sub.operation + ' · ' + sub.id.slice(0, 12);
+        const dryNote = sub.dryRun ? ' [SIMULAÇÃO dryRun]' : '';
         const msg = sub.environment === 'prod'
-          ? 'CONFIRMAÇÃO DE PRODUÇÃO: enviar ' + sub.operation + ' (SHA-256 ' + sub.sha256 + ') para a FE-AP em PRODUÇÃO?'
-          : 'Confirmar envio de ' + sub.operation + ' para ' + sub.environment + '?';
+          ? 'CONFIRMAÇÃO DE PRODUÇÃO: enviar ' + docDesc + dryNote + ' para a FE-AP em PRODUÇÃO? (SHA-256 ' + sub.sha256.slice(0, 16) + '…)'
+          : 'Confirmar envio de ' + docDesc + dryNote + ' para ' + sub.environment + '? (SHA-256 ' + sub.sha256.slice(0, 16) + '…)';
         if (!confirm(msg)) return;
         confirmBtn.disabled = true;
         await approverFetch('POST', sub.confirmUrl + '?sha256=' + encodeURIComponent(sub.sha256));

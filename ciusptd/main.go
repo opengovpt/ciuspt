@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -147,7 +148,7 @@ func isProdFEAPURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	h := strings.ToLower(u.Hostname())
+	h := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if h == "svc.feap.gov.pt" || h == "svcadmin.feap.gov.pt" {
 		return true
 	}
@@ -162,7 +163,7 @@ func isPreProdFEAPURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	h := strings.ToLower(u.Hostname())
+	h := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	return strings.HasSuffix(h, ".feap.gov.pt") && strings.HasPrefix(h, "ppr-")
 }
 
@@ -195,6 +196,15 @@ func validateFEAPOverrides(env ciuspt.Environment, aURL, mURL string) error {
 }
 
 func readSecretFile(path string) (string, error) {
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("secret file %q has insecure permissions %04o; run chmod 0600", path, info.Mode().Perm())
+		}
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -344,7 +354,7 @@ func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Hand
 	go func() {
 		defer close(done)
 		<-ctx.Done()
-		shut, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shut, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shut)
 	}()

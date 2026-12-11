@@ -327,8 +327,8 @@ func (a *app) routes() {
 		return &none{}, nil
 	})
 	add(a.s, op("app-quit", http.MethodPost, "/v1/app/quit"), false, false, false, func(ctx context.Context, _ *none) (*none, error) {
-		if a.s.submissions.hasSending() {
-			return nil, huma.Error409Conflict("a submission is currently being transmitted to FE-AP; wait for it to finish before quitting")
+		if err := a.s.beginQuit(); err != nil {
+			return nil, err
 		}
 		a.quit()
 		return &none{}, nil
@@ -501,7 +501,7 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 
 	if _, already := a.s.hasSession(); already {
 		if a.s.inReentryCooldown() {
-			a.waitPenalty(a.reentryDelay * 4)
+			a.waitPenalty(a.s.reentryPenalty(a.reentryDelay))
 		}
 		tok, status, detail := a.s.verifyReentry(in.User, in.Password)
 		if status == http.StatusOK {
@@ -509,7 +509,7 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status == http.StatusForbidden {
-			a.waitPenalty(a.reentryDelay)
+			a.waitPenalty(a.s.reentryPenalty(a.reentryDelay))
 		}
 		answer(w, status, refusal{Detail: detail})
 		return

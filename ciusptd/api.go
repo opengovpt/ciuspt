@@ -49,6 +49,10 @@ func init() {
 	huma.DefaultArrayNullable = false
 	newError := huma.NewError
 	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
+		const maxErrDetails = 100
+		if len(errs) > maxErrDetails {
+			errs = errs[:maxErrDetails]
+		}
 		for i, e := range errs {
 			var d *huma.ErrorDetail
 			if errors.As(e, &d) {
@@ -85,6 +89,7 @@ type service struct {
 	userHash           [32]byte
 	passHash           [32]byte
 	failedReentries    int
+	reentryStreak      int
 	reentryLockedUntil time.Time
 	approver           string
 	appMode            bool
@@ -140,7 +145,63 @@ func newServiceWithOpts(client *ciuspt.Client, env ciuspt.Environment, reader, a
 	})
 	mux.Handle("/mcp", s.requireReader(scrubMCPErrors(mcpHandler)))
 
-	return s, s.logging(mux)
+	return s, s.logging(s.limitBuildJSON(mux))
+}
+
+// checkJSONContainerCap rejects pathological JSON object/array floods (e.g. millions of empty
+// "{}" elements) in O(n) zero-allocation scan before Huma decodes into map[string]any.
+func checkJSONContainerCap(raw []byte, maxContainers int) bool {
+	inStr := false
+	esc := false
+	n := 0
+	for _, c := range raw {
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+		} else if c == '{' || c == '[' {
+			n++
+			if n > maxContainers {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *service) limitBuildJSON(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/ciuspt/build-xml" && r.Body != nil {
+			tok := bearerToken(r.Header.Get("Authorization"))
+			if !tokenMatch(tok, s.reader) && !tokenMatch(tok, s.person()) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+			if err != nil {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+				return
+			}
+			if int64(len(raw)) > maxBody {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if !checkJSONContainerCap(raw, 10000) {
+				http.Error(w, "JSON document exceeds maximum object/array element cap", http.StatusUnprocessableEntity)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *service) person() string {
@@ -186,9 +247,11 @@ func (s *service) verifyReentryLocked(user, password string) (token string, stat
 		// Always allow valid credentials (after the caller's serialized penalty if in cooldown)
 		// so an unauthenticated local process cannot permanently lock the user out.
 		s.failedReentries = 0
+		s.reentryStreak = 0
 		s.reentryLockedUntil = time.Time{}
 		return s.approver, http.StatusOK, ""
 	}
+	s.reentryStreak++
 	if now.Before(s.reentryLockedUntil) {
 		return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait before trying again"
 	}
@@ -207,6 +270,31 @@ func (s *service) inReentryCooldown() bool {
 	return time.Now().Before(s.reentryLockedUntil)
 }
 
+func (s *service) reentryPenalty(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	s.mu.RLock()
+	streak := s.reentryStreak
+	inCooldown := time.Now().Before(s.reentryLockedUntil)
+	s.mu.RUnlock()
+	if !inCooldown && streak <= 1 {
+		return base
+	}
+	shift := streak - 1
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 5 {
+		shift = 5
+	}
+	d := base << shift
+	if inCooldown && d < base*4 {
+		d = base * 4
+	}
+	return d
+}
+
 func (s *service) activateSession(c *ciuspt.Client, user, password string) (token string, status int, detail string) {
 	if c == nil {
 		return "", http.StatusConflict, "ciusptd requires a verified FE-AP client to connect"
@@ -221,6 +309,7 @@ func (s *service) activateSession(c *ciuspt.Client, user, password string) (toke
 	s.userHash = sha256.Sum256([]byte(user))
 	s.passHash = sha256.Sum256([]byte(password))
 	s.failedReentries = 0
+	s.reentryStreak = 0
 	s.reentryLockedUntil = time.Time{}
 	s.approver = secret()
 	return s.approver, http.StatusOK, ""
@@ -237,9 +326,23 @@ func (s *service) disconnectApp() error {
 	s.userHash = [32]byte{}
 	s.passHash = [32]byte{}
 	s.failedReentries = 0
+	s.reentryStreak = 0
 	s.reentryLockedUntil = time.Time{}
 	s.approver = secret()
 	s.submissions.clearAllNonSending()
+	return nil
+}
+
+// beginQuit atomically checks that no FE-AP transmission is in flight and detaches the active
+// client under s.mu.Lock so no concurrent confirm can start after quit is accepted.
+func (s *service) beginQuit() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.submissions.sending() {
+		return huma.Error409Conflict("a submission is currently being transmitted to FE-AP; wait for it to finish before quitting")
+	}
+	s.client = nil
+	s.approver = secret()
 	return nil
 }
 
@@ -404,6 +507,9 @@ func add[I, O any](s *service, op huma.Operation, exposeMCP, readOnly, openWorld
 		}
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage("{}")
+		}
+		if !checkJSONContainerCap(args, 10000) {
+			return toolError(huma.Error422UnprocessableEntity("JSON arguments exceed maximum object/array element cap")), nil
 		}
 		var raw any
 		if err := json.Unmarshal(args, &raw); err != nil {

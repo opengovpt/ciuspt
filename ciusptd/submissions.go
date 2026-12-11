@@ -20,11 +20,13 @@ import (
 const (
 	submitTimeout         = 60 * time.Second
 	maxStoredSubs         = 100
+	maxCompletedSubs      = 200
 	maxStoredPayloadBytes = 64 << 20 // 64 MiB total across all pending previews
 )
 
 // Submission is a validated mutating FE-AP request waiting in memory for human confirmation.
 type Submission struct {
+	Seq          uint64               `json:"seq"`
 	ID           string               `json:"id"`
 	Operation    string               `json:"operation"`
 	Environment  string               `json:"environment"`
@@ -56,6 +58,7 @@ type submissionEntry struct {
 
 type submissionStore struct {
 	mu  sync.Mutex
+	seq uint64
 	m   map[string]*submissionEntry
 	ttl time.Duration
 }
@@ -73,14 +76,57 @@ func (st *submissionStore) sweepLocked() {
 	}
 }
 
+func (st *submissionStore) evictCompletedLocked() {
+	var completed []*submissionEntry
+	for _, e := range st.m {
+		if e.Status == "sent" || e.Status == "failed" {
+			completed = append(completed, e)
+		}
+	}
+	if len(completed) <= maxCompletedSubs {
+		return
+	}
+	slices.SortFunc(completed, func(a, b *submissionEntry) int {
+		if a.Seq < b.Seq {
+			return -1
+		}
+		if a.Seq > b.Seq {
+			return 1
+		}
+		return 0
+	})
+	for _, e := range completed[:len(completed)-maxCompletedSubs] {
+		delete(st.m, e.ID)
+	}
+}
+
 func (st *submissionStore) add(op, env string, dryRun bool, contentType string, payload []byte, summary *ciuspt.Summary, send sendFunc) (Submission, error) {
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
 	id := hex.EncodeToString(raw[:])
 	sum := sha256.Sum256(payload)
 
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.sweepLocked()
+	activeCount := 0
+	var totalBytes int64
+	for _, existing := range st.m {
+		if existing.Status == "pending" || existing.Status == "sending" {
+			activeCount++
+		}
+		totalBytes += int64(len(existing.payload))
+	}
+	if activeCount >= maxStoredSubs {
+		return Submission{}, huma.Error429TooManyRequests("too many pending submissions in memory; confirm or cancel existing previews first")
+	}
+	if totalBytes+int64(len(payload)) > maxStoredPayloadBytes {
+		return Submission{}, huma.Error429TooManyRequests("pending submission memory limit (64 MiB) reached; confirm or cancel existing previews first")
+	}
+	st.seq++
 	e := &submissionEntry{
 		Submission: Submission{
+			Seq:         st.seq,
 			ID:          id,
 			Operation:   op,
 			Environment: env,
@@ -96,21 +142,8 @@ func (st *submissionStore) add(op, env string, dryRun bool, contentType string, 
 		payload:     append([]byte(nil), payload...),
 		send:        send,
 	}
-
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.sweepLocked()
-	if len(st.m) >= maxStoredSubs {
-		return Submission{}, huma.Error429TooManyRequests("too many in-memory submissions; cancel or clear entries first")
-	}
-	var totalBytes int64
-	for _, existing := range st.m {
-		totalBytes += int64(len(existing.payload))
-	}
-	if totalBytes+int64(len(e.payload)) > maxStoredPayloadBytes {
-		return Submission{}, huma.Error429TooManyRequests("pending submission memory limit (64 MiB) reached; confirm or cancel existing previews first")
-	}
 	st.m[id] = e
+	st.evictCompletedLocked()
 	return e.Submission, nil
 }
 
@@ -137,24 +170,17 @@ func (st *submissionStore) list() []Submission {
 	for _, e := range st.m {
 		out = append(out, e.Submission)
 	}
+	// Sort strictly by immutable creation sequence so cards never jump when confirmed or finished.
 	slices.SortFunc(out, func(a, b Submission) int {
-		if c := a.Expires.Compare(b.Expires); c != 0 {
-			return c
+		if a.Seq < b.Seq {
+			return -1
+		}
+		if a.Seq > b.Seq {
+			return 1
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
 	return out
-}
-
-func (st *submissionStore) hasSending() bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	for _, e := range st.m {
-		if e.Status == "sending" {
-			return true
-		}
-	}
-	return false
 }
 
 func (st *submissionStore) remove(id string) error {
@@ -262,6 +288,7 @@ func (st *submissionStore) finish(id string, out sendOutcome, err error) Submiss
 		e.SendResult = out.sendResult
 		e.Acknowledged = out.acknowledged
 	}
+	st.evictCompletedLocked()
 	return e.Submission
 }
 
