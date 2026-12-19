@@ -2,7 +2,7 @@
 
 A dependency-free Go library (`github.com/opengovpt/ciuspt`) and local human-in-the-loop daemon/app (`ciusptd`) for Portugal's **CIUS-PT 2.1.1** electronic invoicing format (UBL 2.1, EN 16931) and **eSPap FE-AP** (Fatura Eletrónica na Administração Pública, Decreto-Lei n.º 123/2018, Portaria n.º 289/2019).
 
-Starting **1 January 2027**, electronic invoicing in CIUS-PT format is mandatory for all SMEs and micro-enterprises invoicing Portuguese public entities.
+Micro, small and medium-sized enterprises that invoice Portuguese public entities are exempt from CIUS-PT electronic invoicing until **31 December 2026** under the law in force. The 2027 State Budget would extend that exemption to **31 December 2027**: check the date in its text as published in the Diário da República.
 
 - **Offline CIUS-PT 2.1.1 UBL 2.1**: parse (enforcing UBL 2.1 root element sequence, cardinality, allowlist, and XXE/DOCTYPE refusal), validate a focused native Go subset of EN 16931 / CIUS-PT 2.1.1 rules (core structural, datatype, VAT/totals math, AT certification & currency tag pairs, plus optional FE-AP Section 5 checks `BR-CIUS-PT-67..72` and Portuguese mod-11 NIF / mod-97 IBAN checks), summarize (*N.º Compromisso*, *Cabimento*, AT tags, VAT breakdown), and build canonical UBL 2.1 `Invoice` (including Debit Notes) and `CreditNote` XML conforming to OASIS UBL 2.1 XSDs.
   > **Scope note:** The built-in Go validator covers the core CIUS-PT 2.1.1 business and arithmetic rules and is not a complete XSLT/Schematron engine for all 300+ EN 16931 / CIUS-PT Schematron assertions. For authoritative compliance verification prior to production onboarding, run the official eSPap Schematron / FE-AP pre-production dry-run validator.
